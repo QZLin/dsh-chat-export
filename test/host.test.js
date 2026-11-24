@@ -1,7 +1,7 @@
 import { inflateRawSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { API_PREFIX } from '../src/options.js'
-import { apply, inject, name, probeSubagentHeader, runImportZip } from '../src/index.js'
+import { apply, inject, isWindowsRoot, name, probeSubagentHeader, runImportZip } from '../src/index.js'
 import { buildZip } from '../src/zip.js'
 import { buildLogArtifact } from '../src/log.js'
 import { exportServices, mediaExtension, idVariants, readSessionLog, readSessionTitle, writeTextFile } from '../src/sources.js'
@@ -94,6 +94,19 @@ function stubContext(overrides = {}) {
 async function call(route, url, init = {}) {
   return route.fetch(new Request(`http://127.0.0.1:3080${url}`, init))
 }
+
+describe('isWindowsRoot', () => {
+  it('recognises the spellings Windows accepts for a volume root', () => {
+    for (const path of ['X:\\', 'X:/', 'x:\\', 'C:\\']) expect(isWindowsRoot(path), path).toBe(true)
+    expect(isWindowsRoot('\\\\server\\share\\')).toBe(true)
+  })
+
+  it('leaves anything that can host a file alone', () => {
+    for (const path of ['X:\\导出', 'X:\\exports\\', '\\\\server\\share\\dir', '/tmp/out', 'relative/dir']) {
+      expect(isWindowsRoot(path), path).toBe(false)
+    }
+  })
+})
 
 describe('plugin shape', () => {
   it('declares the name and the services it needs', () => {
@@ -410,16 +423,19 @@ describe('the .export route', () => {
 describe('the .save route', () => {
   const sessionId = 'session-11111111-2222-3333-4444-555555555555'
 
-  it.each(['X:\\', 'X:/', '\\\\server\\share\\'])('preserves absolute Windows save directory %s', async (directory) => {
+  it.each([
+    ['X:\\', 'X:\\dsh-chat-exports\\'],
+    ['X:/', 'X:\\dsh-chat-exports\\'],
+    ['\\\\server\\share\\', '\\\\server\\share\\dsh-chat-exports\\'],
+  ])('redirects volume root %s into a writable subdirectory', async (directory, expectedRoot) => {
+    // Node answers EPERM for `mkdir('X:\\', { recursive: true })`, and the host's
+    // atomic write always calls that first — so a root can never host the file.
     resetClock()
     const written = []
     const { ctx, routes } = stubContext({ services: { fs: {
       async resolve(path) { return { targetKey: path, displayPath: path } },
       async stat() { return undefined },
-      async writeText(target) {
-        written.push(target.displayPath)
-        return { operation: 'create', version: 'v1' }
-      },
+      async writeText(target) { written.push(target.displayPath); return { operation: 'create' } },
     } } })
     apply(ctx)
     const response = await call(routes.get(`${API_PREFIX}.save`), '/x', {
@@ -427,10 +443,30 @@ describe('the .save route', () => {
       body: JSON.stringify({ sessionId, directory, options: { format: 'txt' } }),
     })
     expect(response.status).toBe(200)
-    const expectedRoot = directory.replaceAll('/', '\\')
     expect(written[0].startsWith(expectedRoot)).toBe(true)
     expect(written[0].slice(expectedRoot.length)).toMatch(/^dsh-chat-.*\.txt$/u)
-    expect((await response.json()).path).toBe(written[0])
+    const body = await response.json()
+    expect(body.path).toBe(written[0])
+    // The adjustment is reported, not silent.
+    expect(body.adjustedTo).toBe(expectedRoot.replace(/\\$/u, ''))
+  })
+
+  it('leaves a directory that is not a volume root alone', async () => {
+    resetClock()
+    const written = []
+    const { ctx, routes } = stubContext({ services: { fs: {
+      async resolve(path) { return { targetKey: path, displayPath: path } },
+      async stat() { return undefined },
+      async writeText(target) { written.push(target.displayPath); return { operation: 'create' } },
+    } } })
+    apply(ctx)
+    const response = await call(routes.get(`${API_PREFIX}.save`), '/x', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, directory: 'X:\\导出', options: { format: 'txt' } }),
+    })
+    expect(response.status).toBe(200)
+    expect(written[0].startsWith('X:\\导出\\dsh-chat-')).toBe(true)
+    expect((await response.json()).adjustedTo).toBeUndefined()
   })
 
   it.each(['danger-full-access', 'workspace-write'])('passes the live session standing policy (%s) to the writer', async (mode) => {
@@ -579,7 +615,7 @@ describe('the .save route', () => {
     const allowed = await save('danger-full-access')
     expect(allowed.status).toBe(200)
     expect(written).toHaveLength(1)
-    expect(written[0].startsWith('X:\\dsh-chat-')).toBe(true)
+    expect(written[0].startsWith('X:\\dsh-chat-exports\\dsh-chat-')).toBe(true)
   })
 
   it('writes a Markdown file and reports the path', async () => {

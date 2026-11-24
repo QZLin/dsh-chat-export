@@ -92,6 +92,8 @@ const BUNDLE: ModuleLoaderDefinition = {
       path?: string
       title?: string
       count?: number
+      /** The directory a save actually used, when it could not use the typed one. */
+      adjustedTo?: string
     }
 
     /** The dry-run summary of an import. */
@@ -172,7 +174,7 @@ const BUNDLE: ModuleLoaderDefinition = {
      * glance. Keep it equal to package.json: a test compares the built bundle
      * against the manifest, because a remembered version is worse than none.
      */
-    const VERSION = '0.4.1'
+    const VERSION = '0.4.2'
     const API = '/api/dsh-chat-export'
     const HEADER_SLOT = 'conversation.session.header.utilities'
     /** Sentinel value in the workspace picker: type the path by hand instead. */
@@ -234,6 +236,7 @@ const BUNDLE: ModuleLoaderDefinition = {
       'action.saving': '保存中…',
       'notice.downloaded': '导出已开始下载：{name}',
       'notice.saved': '已保存到 {path}',
+      'notice.saved-adjusted': '已保存到 {path}（盘符根目录不能直接写，改用了 {directory}）',
       'error.no-session': '无法确定当前会话。',
       'error.generic': '导出失败：{message}',
       'error.save-zip': '保存到目录只支持 Markdown / HTML / 纯文本 / 会话日志；ZIP 请改用浏览器下载。',
@@ -347,6 +350,7 @@ const BUNDLE: ModuleLoaderDefinition = {
       'action.saving': 'Saving...',
       'notice.downloaded': 'Download started: {name}',
       'notice.saved': 'Saved to {path}',
+      'notice.saved-adjusted': 'Saved to {path} (a drive root cannot host the file directly, so {directory} was used)',
       'error.no-session': 'Could not determine the current session.',
       'error.generic': 'Export failed: {message}',
       'error.save-zip': 'Saving to a directory supports Markdown, HTML, plain text, and the session log; download the ZIP instead.',
@@ -915,7 +919,16 @@ const BUNDLE: ModuleLoaderDefinition = {
           })
           if (!response.ok) throw new Error(await failureText(response))
           const body = await response.json()
-          this.patch(sessionId, { busy: false, open: false, notice: { kind: 'saved', path: body.path } })
+          this.patch(sessionId, {
+            busy: false,
+            open: false,
+            notice: {
+              kind: 'saved',
+              path: body.path,
+              // Present when the host could not write into the directory as typed.
+              ...(typeof body.adjustedTo === 'string' ? { adjustedTo: body.adjustedTo } : {}),
+            },
+          })
         } catch (error) {
           this.patch(sessionId, { busy: false, error: messageOf(error) })
         }
@@ -2056,7 +2069,10 @@ const BUNDLE: ModuleLoaderDefinition = {
                 key: `${notice.kind}:${notice.name ?? notice.path ?? notice.title ?? ''}`,
                 text:
                   notice.kind === 'saved'
-                    ? format(t('notice.saved'), { path: notice.path })
+                    ? format(notice.adjustedTo === undefined ? t('notice.saved') : t('notice.saved-adjusted'), {
+                        path: notice.path,
+                        directory: notice.adjustedTo ?? '',
+                      })
                     : notice.kind === 'imported'
                       ? format(t('notice.imported'), { title: notice.title ?? '', count: notice.count ?? 0 })
                       : notice.kind === 'composed'

@@ -287,10 +287,40 @@ async function buildArtifact(
   return { artifact, log }
 }
 
-/** Absolute target directory for a save request. */
-function resolveSaveDirectory(save: string | null, log: SessionLog, config: PluginConfig): string {
+/** Absolute target directory for a save request, plus any adjustment made to it. */
+function resolveSaveDirectory(
+  save: string | null,
+  log: SessionLog,
+  config: PluginConfig,
+): { directory: string; adjusted: boolean } {
   const base = typeof save === 'string' && save !== '' ? save : config.defaultSaveDir
-  if (posix.isAbsolute(base) || win32.isAbsolute(base)) return base
+  const directory = (posix.isAbsolute(base) || win32.isAbsolute(base)) ? base : relativeToSession(base, log)
+  // A Windows volume root cannot host the write itself: the host's atomic write
+  // calls `mkdir(dirname, { recursive: true })` first, and Node returns EPERM for
+  // a drive root even when it exists (`mkdir('X:\\')`, `mkdir('C:\\')`), which
+  // surfaces as "permission denied" for a directory the user can demonstrably
+  // write to. A subdirectory is fine, so a root becomes `<root>\dsh-chat-exports`.
+  if (!isWindowsRoot(directory)) return { directory, adjusted: false }
+  return { directory: win32.join(directory, config.defaultSaveDir), adjusted: true }
+}
+
+/**
+ * Whether a path is a Windows volume root: `X:\`, `X:/`, or a UNC share root.
+ *
+ * Detected by shape, not by `process.platform`, so the rule is deterministic and
+ * testable on any machine: a drive-letter path only means anything on Windows.
+ *
+ * @param path - the candidate directory.
+ * @returns true for `X:\` / `X:/` / `\\server\share\`.
+ */
+export function isWindowsRoot(path: string): boolean {
+  if (/^[A-Za-z]:[\\/]*$/u.test(path)) return true
+  const unc = /^\\\\[^\\/]+[\\/][^\\/]+[\\/]*$/u.test(path)
+  return unc
+}
+
+/** Resolve a relative save directory against the session's own working directory. */
+function relativeToSession(base: string, log: SessionLog): string {
   const cwd =
     log.header !== undefined && typeof log.header.cwd === 'string' && log.header.cwd !== ''
       ? log.header.cwd
@@ -322,7 +352,7 @@ async function saveArtifact(
       '保存到目录只支持 Markdown / HTML / 纯文本；ZIP 请用浏览器下载（宿主 ctx.fs 没有二进制写入）',
     )
   }
-  const directory = resolveSaveDirectory(resolved.save, log, config)
+  const { directory, adjusted } = resolveSaveDirectory(resolved.save, log, config)
   const filename = exportFilename(artifact.format, artifact.transcript.meta.title, artifact.transcript.meta.createdAt)
   const paths = /^[A-Za-z]:[\\/]|^\\\\/u.test(directory) ? win32 : posix
   const path = paths.join(directory, filename)
@@ -338,6 +368,8 @@ async function saveArtifact(
     bytes: Buffer.byteLength(text),
     format: artifact.format,
     filename,
+    // Say so rather than let the file quietly land somewhere the user did not type.
+    ...(adjusted ? { adjustedTo: directory } : {}),
   }
 }
 

@@ -135,6 +135,7 @@ Markdown（默认关掉工具调用、时间戳、用量）：
 
 - 「保存到目录」只支持文本格式（md / html / txt / log）；ZIP 请用下载
 - **保存遵守会话自己的权限模式。** 写盘走官方 `ctx.fs`：完全权限的会话可以写到任意目录（含 `X:\`、UNC 路径），`workspace-write` 的会话只能写进工作目录。被拒时对话框会说明实际生效的模式、为什么没用上会话权限，以及可行出路；插件不会绕过沙箱，也不会替你申请提权
+- **盘符根目录会落到它下面的 `dsh-chat-exports/`。** 宿主的原子写入要先 `mkdir` 目标目录，而 Node 在 Windows 上对已存在的盘符根目录也返回 `EPERM`，所以 `X:\` 不能直接放文件；填 `X:\导出` 这类子目录则原样使用。换成子目录时提示会写明实际路径
 - JSONL 单独导入不搬图片二进制（引用还在，跨机可能失效）；ZIP 导入会把 `assets/` 写回附件库并重连引用
 - 文字稿导入是有损的；要无损请导 `log`
 - 子会话作为附录追加在文末，不嵌在触发它的工具调用旁边（父日志里没有子会话 id，硬对齐只能靠猜）
@@ -208,6 +209,7 @@ Everything is read through the official services (`sessionPersistence`, `session
 
 - Saving to a directory supports text formats only; download the ZIP instead
 - **A save obeys the session's own sandbox mode.** The write goes through the official `ctx.fs`: a fully-permissioned session can save anywhere (`X:\`, UNC paths), while a `workspace-write` session is limited to its workspace. When it is refused, the dialog says which mode actually applied, why the session's permissions could not be used, and what to do instead — the plugin never routes around the sandbox or asks for you
+- **A drive root lands in `<root>\dsh-chat-exports\`.** The host's atomic write runs `mkdir` on the target directory first, and Node returns `EPERM` on Windows even for an existing drive root, so `X:\` cannot hold the file itself; a subdirectory such as `X:\exports` is used exactly as typed, and the toast names the path that was actually used
 - A JSONL-only import does not move image bytes (references survive; they may not resolve on another machine). A ZIP import writes `assets/` back into the attachment store
 - Transcript import is lossy — use the `log` format for a lossless round trip
 - Sub-sessions are an appendix at the end of the document, not inline at the call that spawned them

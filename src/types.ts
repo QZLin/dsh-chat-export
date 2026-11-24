@@ -301,6 +301,8 @@ export interface SaveResult {
   bytes: number
   format: Format
   filename: string
+  /** Set when the requested directory could not host the file and was replaced. */
+  adjustedTo?: string
 }
 
 // ---------------------------------------------------------------------------

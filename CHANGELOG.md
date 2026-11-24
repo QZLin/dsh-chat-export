@@ -3,6 +3,23 @@
 Notable changes only. Versions follow semantic versioning; this is a DSH
 plugin, so a new capability is a minor bump and a fix is a patch.
 
+## 0.4.2 — 2026-11-29
+
+`X:\` 这种「盘符根目录」原来写不进去，报的是 `permission denied`。
+
+### 修复
+
+- **盘符根目录改为写入它下面的 `dsh-chat-exports/`。** 根因在宿主的原子写入：
+  它每次都先 `mkdir(dirname, { recursive: true })`，而 Node 在 Windows 上对
+  **已存在的盘符根目录**也返回 `EPERM`（`mkdir('X:\\')`、`mkdir('C:\\')` 实测都会
+  失败，`mkdir('X:\\随便一个子目录')` 正常）。宿主把它映射成 `FS_PERMISSION_DENIED`，
+  于是报 `permission denied`——明明那个目录对你是可写的。
+
+  这不是权限问题，所以插件不改权限、也不绕过沙箱：把 `X:\`、`X:/`、
+  `\\server\share\` 这类根路径改成 `<根>\dsh-chat-exports`，并在提示里写明
+  「已保存到 …（盘符根目录不能直接写，改用了 …）」，不悄悄换地方。
+  想自定义就填一个子目录，例如 `X:\导出`，那会原样使用。
+
 ## 0.4.1 — 2026-11-29
 
 保存到目录在 Windows 上不能用了两次：一次是路径被拼错，一次是权限被降级。两次都修了。
