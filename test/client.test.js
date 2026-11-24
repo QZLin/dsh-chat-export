@@ -665,6 +665,19 @@ describe('locale completeness', () => {
     expect(dicts.en.has('format.txt')).toBe(true)
   })
 
+  it('says which switches plain text ignores', async () => {
+    // A verbatim dump has no clock, no usage table, and no child session's turn,
+    // so those three switches do nothing for txt. The note keeps them from
+    // looking live.
+    const body = await renderExportBody({ form: { ...(await loadClient()).exports.defaultForm(), format: 'txt' } })
+    const note = findByClass(body, 'dshce-hint')
+    expect(note).not.toBeNull()
+    expect(note.props.children).toBe('content.txt-note')
+
+    const clean = await renderExportBody({ form: { ...(await loadClient()).exports.defaultForm(), format: 'md' } })
+    expect(findByClass(clean, 'dshce-hint')).toBeNull()
+  })
+
   it('gives every format pill its own label and hint', () => {
     const referenced = referencedKeys(CLIENT_SOURCE)
     for (const format of ['md', 'html', 'zip', 'txt']) {

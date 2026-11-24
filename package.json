@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-export",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Readable transcript export AND replayable import for DeepSeek Harness: turn any Session into a plain-text / Markdown / HTML / ZIP transcript or a JSONL event log, and turn that log back into a real, continuable Session — from the Session header, /export-chat, or /import-session.",
   "type": "module",
   "main": "./dist/index.js",

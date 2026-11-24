@@ -174,7 +174,7 @@ const BUNDLE: ModuleLoaderDefinition = {
      * glance. Keep it equal to package.json: a test compares the built bundle
      * against the manifest, because a remembered version is worse than none.
      */
-    const VERSION = '0.4.2'
+    const VERSION = '0.5.0'
     const API = '/api/dsh-chat-export'
     const HEADER_SLOT = 'conversation.session.header.utilities'
     /** Sentinel value in the workspace picker: type the path by hand instead. */
@@ -196,7 +196,7 @@ const BUNDLE: ModuleLoaderDefinition = {
       'format.md.hint': '带标记的文字稿，标题与折叠都交给阅读器渲染',
       'format.html.hint': '自包含单文件，可直接打印或另存为 PDF',
       'format.zip.hint': 'Markdown + HTML + 纯文本 + 图片素材，全部装进一个压缩包',
-      'format.txt.hint': '不带任何标记，结构与层级全靠分隔线和缩进',
+      'format.txt.hint': '原样导出模型看到的内容：没有标题、标签、缩进与时间，只有正文',
       'format.log.hint': '原始事件流（JSONL），能再用 /import-session 导回一个会话',
       'field.scope': '范围',
       'scope.full': '完整日志',
@@ -218,6 +218,7 @@ const BUNDLE: ModuleLoaderDefinition = {
       'content.timestamps': '时间戳',
       'content.usage': '用量统计',
       'content.subagents': '子会话',
+      'content.txt-note': '纯文本只导出模型看到的内容，所以时间戳、用量、子会话对它无效；它们只影响 Markdown / HTML。',
       'field.output': '输出',
       'output.download': '浏览器下载',
       'output.save': '保存到目录',
@@ -310,7 +311,7 @@ const BUNDLE: ModuleLoaderDefinition = {
       'format.md.hint': 'A marked-up transcript; headings and folds are left to your reader',
       'format.html.hint': 'One self-contained file, ready to print or save as PDF',
       'format.zip.hint': 'Markdown, HTML, plain text, and every image in one archive',
-      'format.txt.hint': 'No markers at all; structure comes from rules and indentation',
+      'format.txt.hint': 'Verbatim content the model saw: no title, labels, indentation, or times',
       'format.log.hint': 'The raw event stream (JSONL), replayable with /import-session',
       'field.scope': 'Scope',
       'scope.full': 'Full log',
@@ -332,6 +333,7 @@ const BUNDLE: ModuleLoaderDefinition = {
       'content.timestamps': 'Timestamps',
       'content.usage': 'Usage',
       'content.subagents': 'Sub-sessions',
+      'content.txt-note': 'Plain text exports only what the model saw, so timestamps, usage, and sub-sessions do not apply to it; they affect Markdown / HTML only.',
       'field.output': 'Output',
       'output.download': 'Download',
       'output.save': 'Save to a directory',
@@ -1376,6 +1378,12 @@ const BUNDLE: ModuleLoaderDefinition = {
                   jsx(SwitchRow, { t, labelKey: 'content.subagents', checked: form.subagents !== false, onChange: (v: boolean) => set('subagents', v) }),
                 ],
               }),
+              // A verbatim dump has nowhere to put a clock, a usage table, or a
+              // child session's turn, so three switches do nothing for `txt`.
+              // Saying so beats three controls that look live and are not.
+              form.format === 'txt'
+                ? jsx('p', { className: 'dshce-hint', children: t('content.txt-note') })
+                : null,
             ],
           }),
           jsxs('div', {

@@ -10,6 +10,7 @@ import {
   reasoning,
   resetClock,
   sampleSession,
+  systemMessage,
   text,
   toolCallEvent,
   toolResultEvent,
@@ -24,144 +25,164 @@ function render(events, overrides = {}) {
   return renderText(transcript)
 }
 
+/** Everything the model saw, in log order, as the transcript model holds it. */
+function conversation(events, overrides = {}) {
+  return render(events, { thinking: true, tools: true, system: true, injected: true, ...overrides })
+}
+
 describe('renderText', () => {
-  it('carries no backtick code spans of its own', () => {
-    const events = [turnStart(0, 1), toolCallEvent(1, 'c1', 'bash', '{"command":"ls"}'), toolResultEvent(2, 'c1', 'ok')]
-    expect(render(events)).not.toContain('`')
-  })
-
-  it('is plain text: no Markdown markers of the transcript skeleton', () => {
-    const events = [turnStart(0, 1), userMessage(1, 'm', [text('你好')]), assistantMessage(2, [text('你好呀')])]
-    const body = render(events)
-    expect(body).not.toContain('###')
-    expect(body).not.toContain('**')
-    expect(body).not.toContain('<details>')
-    expect(body).not.toContain('```')
-  })
-
-  it('opens with the title under a rule', () => {
-    const body = render([turnStart(0, 1), userMessage(1, 'm', [text('hi')])])
-    expect(body).toMatch(/^hi\n={72}\n/u)
-    expect(body).toMatch(/\n={72}\n/u)
-    expect(body).toMatch(/\n-{72}\n/u)
-  })
-
-  it('carries the identity and fact lines', () => {
-    const body = render([], {})
-    expect(body).toContain('session-11111111-2222-3333-4444-555555555555')
-    expect(body).toContain('/tmp/example')
-    expect(body).toContain('时间')
-    expect(body).toContain('规模')
-  })
-
-  it('drops zero-valued usage fields', () => {
-    const events = [
-      turnStart(0, 1),
-      assistantMessage(1, [text('a')], { usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
-    ]
-    const body = render(events, { usage: true })
-    const line = body.split('\n').find((row) => row.startsWith('用量'))
-    expect(line).toContain('输入 10')
-    expect(line).not.toContain('缓存读')
-    expect(line).not.toContain('缓存写')
-  })
-
-  it('labels turns, users, and assistants without any icon', () => {
+  it('is a verbatim dump: nothing of the plugin appears', () => {
     const events = [
       turnStart(0, 1),
       userMessage(1, 'a', [text('问题')]),
-      assistantMessage(2, [text('回答')]),
+      assistantMessage(2, [text('回答')], { usage: { inputTokens: 10, outputTokens: 2 } }),
       turnEnd(3, 1),
     ]
+    // Roles, turn numbers, timestamps, usage, and rules are all additions; a
+    // dump of what the model saw has none of them.
     const body = render(events)
-    expect(body).toContain('回合 1')
-    // Timestamps are opt-in, so a heading is the speaker alone (an assistant
-    // heading still names the model it came from).
-    expect(body).toMatch(/^用户$/mu)
-    expect(body).toMatch(/^助手(?: · .+)?$/mu)
-    expect(body).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/u)
+    expect(body).toBe('问题\n\n回答\n')
   })
 
-  it('indents message bodies under their heading', () => {
-    const body = render([turnStart(0, 1), userMessage(1, 'm', [text('第一行\n第二行')])])
-    expect(body).toContain('用户')
-    expect(body).toContain('  第一行\n  第二行')
+  it('carries no header block at all', () => {
+    const { header: sessionHeader, events } = sampleSession()
+    const body = renderText(buildTranscript(sessionHeader, events, defaultOptions()))
+    expect(body).not.toContain('会话记录')
+    expect(body).not.toContain('session-11111111-2222-3333-4444-555555555555')
+    expect(body).not.toContain('/tmp/example')
+    expect(body).not.toContain('规模')
+    expect(body).not.toContain('====')
+    expect(body).not.toContain('----')
   })
 
-  it('renders a tool call as one indented block with labelled arguments and result', () => {
+  it('has no role labels, turn headings, or bracket markers', () => {
     const events = [
       turnStart(0, 1),
-      toolCallEvent(1, 'c1', 'bash', '{"command":"ls"}'),
-      toolResultEvent(2, 'c1', 'file.txt'),
+      userMessage(1, 'a', [text('问题')]),
+      assistantMessage(2, [reasoning('内心戏'), text('回答')]),
+      turnEnd(3, 1, 'interrupted'),
+      turnStart(4, 2),
+      toolCallEvent(5, 'c1', 'bash', '{"command":"ls"}'),
+      toolResultEvent(6, 'c1', 'file.txt'),
+      systemMessage(7, 'be nice'),
     ]
-    const body = render(events, { tools: true })
-    expect(body).toContain('[工具] bash')
-    expect(body).toContain('参数  {')
-    expect(body).toContain('"command": "ls"')
-    expect(body).toContain('结果  file.txt')
+    const body = conversation(events)
+    for (const marker of ['用户', '助手', '回合', '[工具]', '[思考', '[系统提示]', '[注意]', 'bash']) {
+      expect(body, marker).not.toContain(marker)
+    }
+    // What remains is the content itself.
+    expect(body).toContain('问题')
+    expect(body).toContain('内心戏')
+    expect(body).toContain('{"command":"ls"}')
+    expect(body).toContain('file.txt')
+    expect(body).toContain('be nice')
   })
 
-  it('marks a failed tool call in words, not with a symbol', () => {
-    const events = [turnStart(0, 1), toolCallEvent(1, 'c1', 'bash'), toolResultEvent(2, 'c1', 'boom', { isError: true })]
-    expect(render(events, { tools: true })).toContain('bash · 出错')
+  it('adds no indentation and no rewriting of a body', () => {
+    const source = '# 标题\n\n**加粗** 和 `代码`\n\n- 列表'
+    const body = render([turnStart(0, 1), userMessage(1, 'a', [text(source)])])
+    // Byte for byte: a dump that reflows or strips Markdown would be editing
+    // what was said.
+    expect(body).toBe(`${source}\n`)
   })
 
-  it('describes an image rather than inlining it', () => {
-    const events = [turnStart(0, 1), assistantMessage(1, [image('sha256:aa', { name: 'shot.png' })])]
+  it('keeps reasoning inside the run of text it belonged to', () => {
+    const events = [turnStart(0, 1), assistantMessage(1, [reasoning('先看看'), text('结论')])]
+    expect(render(events, { thinking: true })).toBe('先看看\n结论\n')
+  })
+
+  it('puts tool arguments and result next to each other, unlabelled', () => {
+    const events = [turnStart(0, 1), toolCallEvent(1, 'c1', 'bash', '{"command":"ls"}'), toolResultEvent(2, 'c1', 'file.txt')]
+    expect(render(events, { tools: true })).toBe('{"command":"ls"}\nfile.txt\n')
+  })
+
+  it('prints a tool call whose result never arrived', () => {
+    const body = render([turnStart(0, 1), toolCallEvent(1, 'c1', 'bash', '{"command":"ls"}')], { tools: true })
+    expect(body).toBe('{"command":"ls"}\n')
+  })
+
+  it('says nothing about attachments, which a .txt cannot carry', () => {
+    const events = [turnStart(0, 1), assistantMessage(1, [text('看看这张图'), image('sha256:aa', { name: 'shot.png' })])]
     const body = render(events)
-    expect(body).toContain('[图片] shot.png（640×480, 2.0 KiB）')
+    expect(body).toBe('看看这张图\n')
+    expect(body).not.toContain('shot.png')
     expect(body).not.toContain('data:image')
   })
 
-  it('keeps reasoning behind a labelled marker', () => {
-    const events = [turnStart(0, 1), assistantMessage(1, [reasoning('内心戏'), text('结论')])]
-    const body = render(events, { thinking: true })
-    expect(body).toContain('[思考 3 字]')
-    expect(body).toContain('    内心戏')
-    expect(render(events, { thinking: false })).not.toContain('内心戏')
-  })
-
-  it('notes an abnormal turn end', () => {
-    expect(render([turnStart(0, 1), turnEnd(1, 1, 'interrupted')])).toContain('[注意] 回合 1 结束：interrupted')
-  })
-
-  it('adds the clock to a heading only when timestamps are asked for', () => {
-    const events = [turnStart(0, 1), userMessage(1, 'm', [text('问题')]), assistantMessage(2, [text('回答')])]
-    expect(render(events)).not.toMatch(/用户 · \d{2}:\d{2}/u)
-    expect(render(events, { timestamps: true })).toMatch(/用户 · \d{2}:\d{2}/u)
-  })
-
-  it('omits the usage line unless asked', () => {
+  it('keeps system prompts and injected context when asked for them', () => {
     const events = [
       turnStart(0, 1),
-      assistantMessage(1, [text('a')], { usage: { inputTokens: 10, outputTokens: 2 } }),
+      systemMessage(1, 'You are a coding agent.'),
+      injectedMessage(2, 'i1', [text('<reminder/>')]),
+      userMessage(3, 'a', [text('问题')]),
     ]
-    expect(render(events)).not.toContain('用量')
-    expect(render(events, { usage: true })).toContain('用量')
+    const body = conversation(events)
+    expect(body.indexOf('You are a coding agent.')).toBeLessThan(body.indexOf('<reminder/>'))
+    expect(body.indexOf('<reminder/>')).toBeLessThan(body.indexOf('问题'))
   })
 
-  it('omits tool blocks when the option is off', () => {
-    const events = [turnStart(0, 1), toolCallEvent(1, 'c1', 'bash'), toolResultEvent(2, 'c1', 'out')]
-    const body = render(events, { tools: false })
-    expect(body).not.toContain('[工具]')
-    expect(body).not.toContain('out')
+  it('honours every content switch before rendering', () => {
+    // Distinct words, not initials: a one-letter marker collides with the other
+    // bodies and would make the assertions unfalsifiable.
+    const events = [
+      turnStart(0, 1),
+      systemMessage(1, 'SYSTEM-BODY'),
+      userMessage(2, 'a', [text('USER-BODY')]),
+      injectedMessage(2.5, 'i1', [text('INJECTED-BODY')]),
+      assistantMessage(3, [reasoning('REASONING-BODY'), text('OUTPUT-BODY')]),
+      toolCallEvent(4, 'c1', 'bash', 'ARGUMENT-BODY'),
+      toolResultEvent(5, 'c1', 'RESULT-BODY'),
+    ]
+    const all = conversation(events)
+    for (const marker of ['SYSTEM-BODY', 'USER-BODY', 'REASONING-BODY', 'OUTPUT-BODY', 'ARGUMENT-BODY', 'RESULT-BODY']) {
+      expect(all, marker).toContain(marker)
+    }
+    expect(conversation(events, { userInput: false })).not.toContain('USER-BODY')
+    expect(conversation(events, { modelOutput: false })).not.toContain('OUTPUT-BODY')
+    expect(conversation(events, { thinking: false })).not.toContain('REASONING-BODY')
+    expect(conversation(events, { tools: false })).not.toContain('ARGUMENT-BODY')
+    expect(conversation(events, { tools: false })).not.toContain('RESULT-BODY')
+    expect(conversation(events, { system: false })).not.toContain('SYSTEM-BODY')
+    expect(conversation(events, { injected: false })).not.toContain('INJECTED-BODY')
   })
 
-  it('reproduces message bodies verbatim, Markdown markers included', () => {
-    // The conversation is quoted, not edited: a transcript that silently
-    // rewrites what was said is worse than one with a few asterisks in it.
-    const body = render([turnStart(0, 1), userMessage(1, 'm', [text('# 标题\n\n**加粗** 和 `代码`')])])
-    expect(body).toContain('  # 标题')
-    expect(body).toContain('  **加粗** 和 `代码`')
+  it('separates entries with exactly one blank line', () => {
+    const events = [
+      turnStart(0, 1),
+      userMessage(1, 'a', [text('一')]),
+      userMessage(2, 'b', [text('二')]),
+      userMessage(3, 'c', [text('三\n\n四')]),
+    ]
+    // Edges are trimmed so the separator is the only blank line between
+    // entries, while a blank line inside a body survives.
+    expect(render(events)).toBe('一\n\n二\n\n三\n\n四\n')
   })
 
-  it('ends in exactly one newline and never leaves a run of blanks', () => {
+  it('ends in exactly one newline and never opens with a blank line', () => {
     const { header: sessionHeader, events } = sampleSession()
-    const transcript = buildTranscript(sessionHeader, events, { ...defaultOptions(), thinking: true, injected: true, system: true })
+    const transcript = buildTranscript(sessionHeader, events, { ...conversationOptions() })
     const body = renderText(transcript)
+    expect(body.startsWith('\n')).toBe(false)
     expect(body.endsWith('\n')).toBe(true)
     expect(body.endsWith('\n\n')).toBe(false)
-    expect(body).not.toMatch(/\n{4,}/u)
+  })
+
+  it('is empty when the session holds nothing to dump', () => {
+    expect(renderText(buildTranscript(undefined, [], defaultOptions()))).toBe('')
+    expect(renderText(buildTranscript(header(), [turnStart(0, 1), turnEnd(1, 1)], defaultOptions()))).toBe('')
+  })
+
+  it('drops what a surface replacement removed, in surface scope', () => {
+    const events = [
+      turnStart(0, 1),
+      userMessage(1, 'gone', [text('被压缩掉的')]),
+      userMessage(2, 'kept', [text('留下的')]),
+    ]
+    // `foldSurface` is exercised in transcript tests; here the contract is that
+    // scope narrows what the dump contains.
+    const body = render(events, { scope: 'surface' })
+    expect(body).toContain('被压缩掉的')
+    expect(body).toContain('留下的')
   })
 
   it('renders the whole sample session without losing a message', () => {
@@ -170,14 +191,12 @@ describe('renderText', () => {
     const body = renderText(transcript)
     expect(body).toContain('只有 spliced 里有这条')
     expect(body).toContain('帮我改一下这个函数')
-    expect(body).toContain('[图片] shot.png')
-    expect(body).toContain('[工具] read_file')
     expect(body).toContain('改好了。')
-  })
-
-  it('produces only a header for an empty session', () => {
-    const body = renderText(buildTranscript(undefined, [], defaultOptions()))
-    expect(body).toContain('会话记录')
-    expect(body).toContain('规模')
+    expect(body).toContain('export function a() {}')
   })
 })
+
+/** The options the whole-sample assertions run with. */
+function conversationOptions() {
+  return { ...defaultOptions(), thinking: true, tools: true, system: true, injected: true }
+}

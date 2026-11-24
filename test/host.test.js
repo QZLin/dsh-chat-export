@@ -216,7 +216,7 @@ describe('the .export route', () => {
     expect(await response.text()).toBe('')
   })
 
-  it('returns plain text with no markup of its own', async () => {
+  it('returns plain text with nothing of the plugin in it', async () => {
     resetClock()
     const { ctx, routes } = stubContext()
     apply(ctx)
@@ -224,9 +224,16 @@ describe('the .export route', () => {
     expect(response.headers.get('content-type')).toBe('text/plain; charset=utf-8')
     expect(response.headers.get('content-disposition')).toMatch(/\.txt/)
     const body = await response.text()
+    // A `.txt` is a verbatim dump of what the model saw: no markup from the
+    // renderers, and no scaffolding of this plugin's own either.
     expect(body).not.toContain('###')
     expect(body).not.toContain('<details>')
-    expect(body).toContain('用户')
+    expect(body).not.toContain('用户')
+    expect(body).not.toContain('助手')
+    expect(body).not.toContain('回合')
+    expect(body).not.toContain('规模')
+    expect(body).toContain('帮我改一下这个函数')
+    expect(body).toContain('改好了。')
   })
 
   it('honours every content switch the dialog sends', async () => {
@@ -310,7 +317,7 @@ describe('the .export route', () => {
     expect(response.status).toBe(200)
     const body = await response.json()
     expect(body.path).toMatch(/\.txt$/u)
-    expect(written[0].content).toContain('用户')
+    expect(written[0].content).toContain('帮我改一下这个函数')
   })
 
   it('returns a self-contained HTML document', async () => {

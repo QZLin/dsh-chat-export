@@ -13,7 +13,7 @@
 ### 特性
 
 - **两种入口** —— 会话头部图标按钮，或 `/export-chat` 命令；命令行解析出的选项会带进对话框，两边不会打架
-- **五种格式，默认纯文本** —— `txt`（无任何标记）、`md`、`html`（单文件、可打印成 PDF）、`zip`（md + html + txt + 图片 + `meta.json`）、`log`（JSONL 原始事件流，可再导入）。不带参数就是 `.txt`：哪台机器都能打开
+- **五种格式，默认纯文本** —— `txt`（**只含模型看到的内容，原样不打码**）、`md`、`html`（单文件、可打印成 PDF）、`zip`（md + html + txt + 图片 + `meta.json`）、`log`（JSONL 原始事件流，可再导入）。不带参数就是 `.txt`：哪台机器都能打开，且内容可以直接拿去比对或再喂给模型
 - **真导入** —— `/import-session <文件>` 认 JSONL 日志、ZIP 包、手写文字稿、Chatbox 导出（HTML / JSON）、DeepSeek 官网导出（`deepseek_data-*.zip`）。走宿主的 `sessions.create({ seed })` + 持久化 + `workspace.attachSession`，导入后能继续聊
 - **手写对话** —— 对话框第三个 tab：自己写用户 / 模型消息（只有模型的有思维框），一键建成真实会话
 - **内容可选** —— 用户输入、模型输出、思维链、系统提示、工具调用、注入内容、时间戳、用量、子会话，九个开关，**开关状态会记住**（下次打开还是上次的样子）
@@ -106,7 +106,9 @@ Markdown（默认关掉工具调用、时间戳、用量）：
 正文……
 ```
 
-纯文本：同样的内容，结构靠分隔线与缩进，正文原样照搬（连 Markdown 标记一起）——宁愿留几个星号，也不悄悄改你说过的话。
+纯文本：**只有模型看到的内容本身**，逐字原样，条与条之间空一行。没有标题、会话 id、模型名、时间、统计、回合标题，没有 `[工具]`/`[思考]` 这类标记，也不加缩进——这些都是给人读的脚手架，而 `.txt` 的用途是「模型到底看到了什么」，可以直接 diff 或再喂回一个上下文。代价是它没有结构：要读会话请用 md / html。
+
+需注意两点：`--timestamps` / `--usage` 只影响 md / html（原样文本里没有放时间的位置）；工具结果超过 `--limit`（默认 4000 字）会在构建时就被截断，要完整内容请用 `--limit=0`。
 
 文件名 `dsh-chat-<标题>-<日期>.<扩展名>`；标题里的路径分隔符与控制字符会被中和，中日韩字符保留。
 
@@ -159,7 +161,7 @@ The official `@deepseek-ai/dsh-session-log-export` hands you a raw log (`session
 ### Features
 
 - **Two entry points** — the Session header button, or the `/export-chat` command; a typed line presets the dialog, so the two cannot disagree
-- **Five formats, plain text by default** — `txt` (no markers), `md`, `html` (one file, printable to PDF), `zip` (md + html + txt + images + `meta.json`), `log` (JSONL, replayable). No format given means a `.txt` that opens anywhere
+- **Five formats, plain text by default** — `txt` (**only what the model saw, verbatim**), `md`, `html` (one file, printable to PDF), `zip` (md + html + txt + images + `meta.json`), `log` (JSONL, replayable). No format given means a `.txt` that opens anywhere and can be diffed against, or fed back into, a model context
 - **Real import** — `/import-session <file>` accepts a JSONL log, a ZIP bundle, a hand-written transcript, a Chatbox export (HTML / JSON), or a DeepSeek chat export. Imported sessions are seeded through the host, persisted, and attached to a workspace, so you can keep talking in them
 - **Write a dialogue by hand** — the dialog's third tab, with reasoning on the model's side only
 - **Content switches** — user input, model output, reasoning, system prompt, tool calls, injected context, timestamps, usage, sub-agents. **They are remembered** for the next open

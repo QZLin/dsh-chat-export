@@ -1,197 +1,120 @@
 // dsh-chat-export - transcript model to plain text.
 //
-// Markdown and HTML both delegate structure to a renderer: headings, fences,
-// and disclosures do the work, and the reader's viewer decides how they look.
-// A `.txt` has none of that, so this module carries the structure itself with
-// the only tools plain text has - rules, indentation, and blank lines.
+// A `.txt` from this plugin is a verbatim content dump: only the text the model
+// saw and produced, in log order, with nothing of the plugin's own added. No
+// title, no session metadata, no turn headings, no role labels, no indentation,
+// no bracket markers - those are reading aids for the rendered formats, and a
+// plain-text export that carries them is no longer what the model saw. That is
+// the point of the format: it can be diffed against a model context, quoted
+// into another one, or grepped without stripping scaffolding first.
 //
-// Message bodies are reproduced verbatim, Markdown markers and all. Stripping
-// them would mean rewriting the conversation, and a transcript that silently
-// edits what was said is worse than one with a few asterisks in it.
+// Message bodies are reproduced byte for byte, Markdown markers and all.
+// Stripping them would mean rewriting the conversation, and a transcript that
+// silently edits what was said is worse than one with a few asterisks in it.
+//
+// Two consequences are deliberate rather than oversights:
+//
+//   - Such a document has no structure of its own, so nothing here is
+//     recoverable by a reader: use Markdown or HTML to read a session, and
+//     plain text to take it somewhere else.
+//   - A tool result longer than `--limit` is shortened when the transcript is
+//     built, so a truly complete dump needs `--limit=0`. The renderer cannot
+//     restore what it was never given, and it will not pretend otherwise with a
+//     marker, because a marker is exactly the kind of addition this format
+//     refuses.
 
-import {
-  describeAttachment,
-  formatClock,
-  formatDuration,
-  formatNumber,
-  formatStamp,
-  prettyJson,
-  toolSummary,
-} from './markdown.js'
-import type { AttachmentRef, MessagePart, ToolEntry, Transcript } from './types.js'
+import type { MessagePart, ToolEntry, Transcript, TranscriptEntry } from './types.js'
 
-/** Rule widths kept short enough to survive an 80-column terminal. */
-const WIDE_RULE = '='.repeat(72)
-const THIN_RULE = '-'.repeat(72)
+/** One blank line between entries. The only thing this format adds. */
+const SEPARATOR = '\n\n'
 
-/** One indentation step inside a message. */
-const INDENT = '  '
-
-/** One `label  value` line in the header block. */
-function metaLine(label: string, value: string): string {
-  return `${label}  ${value}`
+/**
+ * Drop the newlines at a block's edges.
+ *
+ * Blank lines are how entries are separated, so trailing ones would run together
+ * with the separator into a gap that says nothing. Whitespace at a boundary is
+ * separation rather than content; whitespace inside a body is left untouched.
+ *
+ * @param text - one entry's raw text.
+ * @returns the same text without leading or trailing newlines.
+ */
+function trimEdges(text: string): string {
+  return text.replace(/^\n+/u, '').replace(/\n+$/u, '')
 }
 
-/** `name（640×480, 2.0 KiB）` for one attachment reference. */
-function describeAttachmentRef(ref: AttachmentRef): string {
-  const name = ref.name === undefined || ref.name === '' ? String(ref.attachmentId ?? '附件') : String(ref.name)
-  const detail = describeAttachment(ref)
-  return detail === '' ? name : `${name}（${detail}）`
-}
-
-/** The header block: title, identity, and the fact lines. */
-function renderHeader(transcript: Transcript): string[] {
-  const { meta } = transcript
-  const counts = meta.counts
-  const lines = [meta.title === '' ? '会话记录' : meta.title, WIDE_RULE, '']
-
-  if (meta.sessionId !== '') lines.push(meta.sessionId)
-  if (meta.cwd !== '') lines.push(meta.cwd)
-  if (meta.sessionId !== '' || meta.cwd !== '') lines.push('')
-
-  if (meta.models.length > 0) lines.push(metaLine('模型', meta.models.join(' · ')))
-  if (meta.createdAt > 0) {
-    const span =
-      meta.updatedAt > meta.createdAt
-        ? ` → ${formatStamp(meta.updatedAt)}（${formatDuration(meta.updatedAt - meta.createdAt)}）`
-        : ''
-    lines.push(metaLine('时间', `${formatStamp(meta.createdAt)}${span}`))
-  }
-  const size = [`${formatNumber(counts.turns)} 轮`, `${formatNumber(counts.steps)} 步`, `${formatNumber(counts.toolCalls)} 次工具调用`]
-  if (counts.humanMessages > 0) size.splice(2, 0, `用户 ${formatNumber(counts.humanMessages)} 条`)
-  if (counts.assistantMessages > 0) size.splice(3, 0, `助手 ${formatNumber(counts.assistantMessages)} 条`)
-  if (counts.images > 0) size.push(`图片 ${formatNumber(counts.images)} 张`)
-  if (meta.options.thinking && counts.reasoningBlocks > 0) size.push(`思考 ${formatNumber(counts.reasoningBlocks)} 段`)
-  if (counts.injectedMessages > 0) size.push(`注入 ${formatNumber(counts.injectedMessages)} 条`)
-  lines.push(metaLine('规模', size.join(' · ')))
-
-  if (meta.options.usage && meta.usage.reportedSteps > 0) {
-    const usage = meta.usage
-    const parts = [`输入 ${formatNumber(usage.inputTokens)}`, `输出 ${formatNumber(usage.outputTokens)}`]
-    if (usage.cacheReadTokens > 0) parts.push(`缓存读 ${formatNumber(usage.cacheReadTokens)}`)
-    if (usage.cacheWriteTokens > 0) parts.push(`缓存写 ${formatNumber(usage.cacheWriteTokens)}`)
-    if (usage.reasoningTokens > 0) parts.push(`推理 ${formatNumber(usage.reasoningTokens)}`)
-    parts.push(`合计 ${formatNumber(usage.totalTokens)}`)
-    lines.push(metaLine('用量', parts.join(' · ')))
-  }
-  if (meta.scope === 'surface') lines.push(metaLine('范围', '仅当前模型上下文'))
-
-  lines.push('', THIN_RULE, '')
-  return lines
-}
-
-/** Indent every line of a block by one or more steps. */
-function indentBlock(text: string, steps = 1): string {
-  const prefix = INDENT.repeat(steps)
-  return String(text ?? '')
-    .split('\n')
-    .map((line) => (line === '' ? '' : prefix + line))
-    .join('\n')
-}
-
-/** A `label  first line` line with the rest of the body hanging under it. */
-function labelled(label: string, body: string): string {
-  const lines = String(body ?? '').split('\n')
-  const pad = ' '.repeat(label.length + 2)
-  const head = `${INDENT.repeat(2)}${label}  ${lines[0] ?? ''}`
-  const rest = lines.slice(1).map((line) => (line === '' ? '' : `${INDENT.repeat(2)}${pad}${line}`))
-  return [head, ...rest].join('\n')
-}
-
-/** The tool summary with the code-span markers removed. */
-function plainToolSummary(entry: ToolEntry): string {
-  return toolSummary(entry).replace(/`/gu, '')
-}
-
-/** One tool entry as an indented block. */
-function renderTool(entry: ToolEntry): string {
-  const lines = [`${INDENT}[工具] ${plainToolSummary(entry)}`]
-  if (entry.arguments !== '') lines.push(labelled('参数', prettyJson(entry.arguments)))
-  if (entry.result !== null) {
-    lines.push(labelled('结果', entry.result.text === '' ? '（无文本输出）' : entry.result.text))
-    for (const ref of entry.result.images ?? []) lines.push(`${INDENT.repeat(2)}[图片] ${describeAttachmentRef(ref)}`)
-  }
-  return lines.join('\n')
-}
-
-/** The indented blocks of one message's parts. */
-function renderParts(parts: readonly MessagePart[]): string[] {
-  const blocks: string[] = []
+/**
+ * The text of a message's content blocks, in their original order.
+ *
+ * Reasoning is a content block rather than an event, so it belongs in the same
+ * run as the prose. Attachments contribute nothing: a `.txt` has no way to carry
+ * an image, and naming one would be the plugin talking.
+ *
+ * @param parts - the message's parts, already filtered by the content switches.
+ * @returns the parts joined by a single newline.
+ */
+function partsText(parts: readonly MessagePart[]): string {
+  const pieces: string[] = []
   for (const part of parts) {
-    if (part.type === 'text') blocks.push(indentBlock(part.text))
-    else if (part.type === 'reasoning') {
-      const length = Array.from(part.text).length
-      blocks.push(`${INDENT}[思考 ${formatNumber(length)} 字]\n${indentBlock(part.text, 2)}`)
-    } else if (part.type === 'image') blocks.push(`${INDENT}[图片] ${describeAttachmentRef(part.ref)}`)
-    else if (part.type === 'file') blocks.push(`${INDENT}[文件] ${describeAttachmentRef(part.ref)}`)
+    if (part.type === 'text' || part.type === 'reasoning') pieces.push(part.text)
   }
-  return blocks
+  return pieces.join('\n')
 }
 
-/** A labelled message heading. */
-function messageHeading(bits: readonly string[]): string {
-  return bits.join(' ')
+/**
+ * One tool call: the arguments the model emitted, then the result it received.
+ *
+ * Both are recorded exactly as they appear in the log - the arguments are not
+ * pretty-printed and neither side is labelled. `name` is omitted on purpose: it
+ * is structure rather than content, and inventing a separator to join it to the
+ * arguments would be the plugin's formatting again.
+ *
+ * @param entry - the tool entry whose result may not have arrived yet.
+ * @returns the arguments and result as one block.
+ */
+function toolText(entry: ToolEntry): string {
+  const pieces: string[] = []
+  if (entry.arguments !== '') pieces.push(entry.arguments)
+  const result = entry.result
+  if (result !== null && result.text !== '') pieces.push(result.text)
+  return pieces.join('\n')
+}
+
+/**
+ * The content one entry contributes, or an empty string for entries that carry
+ * none of the model's text.
+ *
+ * Turns and notes are left out: a turn boundary and a "this turn was retried"
+ * remark describe the log, not the conversation, and neither is visible to the
+ * model.
+ *
+ * Tool traffic is the one switch the transcript builder leaves for the renderer
+ * - the other content switches filter at build time - so it is decided here.
+ *
+ * @param entry - one transcript entry.
+ * @param showTools - whether the export asked for tool calls and results.
+ * @returns that entry's verbatim text.
+ */
+function entryText(entry: TranscriptEntry, showTools: boolean): string {
+  if (entry.kind === 'system') return entry.text
+  if (entry.kind === 'user') return partsText(entry.parts)
+  if (entry.kind === 'assistant') return partsText(entry.parts)
+  if (entry.kind === 'tool') return showTools ? toolText(entry) : ''
+  return ''
 }
 
 /**
  * Render a transcript as plain text.
  *
  * @param transcript - the model returned by `buildTranscript`.
- * @returns the text document, ending in exactly one newline.
+ * @returns the entries separated by blank lines, ending in one newline, or an
+ *   empty string when the session holds nothing to dump.
  */
 export function renderText(transcript: Transcript): string {
-  const { meta } = transcript
-  const out = renderHeader(transcript)
-
-  const pushMessage = (heading: string, parts: readonly MessagePart[]): void => {
-    out.push(heading)
-    const blocks = renderParts(parts)
-    if (blocks.length === 0) blocks.push(`${INDENT}（本条没有可显示的内容）`)
-    for (const block of blocks) {
-      out.push(block, '')
-    }
-  }
-
+  const showTools = transcript.meta.options.tools === true
+  const blocks: string[] = []
   for (const entry of transcript.entries) {
-    if (entry.kind === 'turn') {
-      const head = [`回合 ${entry.index ?? '?'}`]
-      if (entry.durationMs !== null) head.push('·', formatDuration(entry.durationMs))
-      out.push(head.join(' '), '')
-      continue
-    }
-
-    if (entry.kind === 'note') {
-      out.push(`${INDENT}[注意] ${entry.text}`, '')
-      continue
-    }
-
-    if (entry.kind === 'user') {
-      const bits = [entry.human ? '用户' : '注入内容']
-      if (meta.options.timestamps && entry.at > 0) bits.push('·', formatClock(entry.at))
-      if (!entry.human && entry.origin !== '') bits.push(`· ${entry.origin}`)
-      pushMessage(messageHeading(bits), entry.parts)
-      continue
-    }
-
-    if (entry.kind === 'assistant') {
-      const bits = ['助手']
-      if (meta.options.timestamps && entry.at > 0) bits.push('·', formatClock(entry.at))
-      if (entry.model !== '') bits.push(`· ${entry.model}`)
-      if (entry.interrupted) bits.push('· 被打断')
-      pushMessage(messageHeading(bits), entry.parts)
-      continue
-    }
-
-    if (entry.kind === 'tool') {
-      if (!meta.options.tools) continue
-      out.push(renderTool(entry), '')
-      continue
-    }
-
-    if (entry.kind === 'system') {
-      out.push(`${INDENT}[系统提示] 回合 ${entry.turn ?? '?'}`, indentBlock(entry.text, 2), '')
-    }
+    const text = trimEdges(entryText(entry, showTools))
+    if (text !== '') blocks.push(text)
   }
-
-  return `${out.join('\n').replace(/\n{4,}/gu, '\n\n\n').trimEnd()}\n`
+  return blocks.length === 0 ? '' : `${blocks.join(SEPARATOR)}\n`
 }
