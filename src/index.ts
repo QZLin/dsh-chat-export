@@ -1144,14 +1144,21 @@ export function apply(ctx: HostContext, config: Partial<PluginConfig> = {}): voi
       try {
         const url = new URL(request.url)
         const resolved = resolveRequest(state, url.searchParams)
-        resolved.options = { ...resolved.options, format: 'md', images: 'none' }
+        // Preview the document the export would actually produce. Plain text is
+        // the case that matters: it is a verbatim dump with no header, so
+        // previewing it as Markdown showed a title and a fact table the export
+        // would never contain. The rendered formats and the archive fall back to
+        // Markdown, which is the readable stand-in for each of them.
+        const plain = resolved.options.format === 'txt'
+        resolved.options = { ...resolved.options, format: plain ? 'txt' : 'md', images: 'none' }
         const { artifact } = await buildArtifact(ctx, resolved, request.signal)
         const limit = Math.max(200, Number(settings.previewChars) || DEFAULT_PREVIEW_CHARS)
         const full = artifact.buffer.toString('utf8')
         const truncated = full.length > limit
-        const text = truncated ? `${full.slice(0, limit)}\n\n---\n\n_（预览已截断，完整内容请导出）_\n` : full
+        const tail = plain ? `\n\n（预览已截断，完整内容请导出）\n` : `\n\n---\n\n_（预览已截断，完整内容请导出）_\n`
+        const text = truncated ? `${full.slice(0, limit)}${tail}` : full
         const headers = {
-          'content-type': 'text/markdown; charset=utf-8',
+          'content-type': plain ? 'text/plain; charset=utf-8' : 'text/markdown; charset=utf-8',
           'content-length': String(Buffer.byteLength(text)),
           'x-dsh-chat-export-truncated': truncated ? '1' : '0',
         }

@@ -721,11 +721,27 @@ describe('the .save route', () => {
 describe('the .preview route', () => {
   const sessionId = 'session-11111111-2222-3333-4444-555555555555'
 
+  it('previews plain text as plain text, without the Markdown header', async () => {
+    // The preview has to show the document the export would produce. Plain text
+    // is a verbatim dump, so previewing it as Markdown used to display a title
+    // and a fact table that the exported file would never contain.
+    resetClock()
+    const { ctx, routes } = stubContext()
+    apply(ctx)
+    const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}&format=txt`)
+    expect(response.headers.get('content-type')).toMatch(/^text\/plain/)
+    const body = await response.text()
+    expect(body).not.toContain('# 标题来自 sessionQuery')
+    expect(body).not.toContain('| 模型 |')
+    expect(body).not.toContain('## 回合')
+    expect(body).toContain('帮我改一下这个函数')
+  })
+
   it('returns Markdown without embedded images', async () => {
     resetClock()
     const { ctx, routes } = stubContext()
     apply(ctx)
-    const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}`)
+    const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}&format=md`)
     expect(response.headers.get('content-type')).toMatch(/^text\/markdown/)
     const body = await response.text()
     expect(body).toContain('# 标题来自 sessionQuery')
@@ -737,7 +753,7 @@ describe('the .preview route', () => {
     resetClock()
     const { ctx, routes } = stubContext()
     apply(ctx, { previewChars: 200 })
-    const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}`)
+    const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}&format=md`)
     expect(response.headers.get('x-dsh-chat-export-truncated')).toBe('1')
     expect(await response.text()).toContain('预览已截断')
   })
