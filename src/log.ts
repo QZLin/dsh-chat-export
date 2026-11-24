@@ -16,6 +16,8 @@
 // Everything here is a pure function over strings, so the format is testable
 // without a host.
 
+import type { SessionEvent, SessionHeader } from './types.js'
+
 /** Envelope discriminator written as the first line of a `.jsonl` artifact. */
 export const LOG_KIND = 'dsh-chat-export/log'
 
@@ -28,9 +30,30 @@ export const LOG_FILENAME = 'log.jsonl'
 /** Session format generation this plugin writes and reads. */
 export const SESSION_FORMAT_VERSION = 4
 
+/** What one sidecar artifact parses to. */
+export interface ParsedLog {
+  /** `{}` when the file carried no header; the caller decides the defaults. */
+  header: SessionHeader
+  events: SessionEvent[]
+  title: string
+  warnings: string[]
+}
+
+/** What `buildLogArtifact` takes. */
+export interface LogArtifactInput {
+  header?: SessionHeader
+  events?: readonly SessionEvent[]
+  title?: string
+  /** ISO timestamp; defaults to now. */
+  exportedAt?: string
+}
+
 /** A parse failure with a machine-readable reason. */
 export class LogFormatError extends Error {
-  constructor(code, message) {
+  /** Machine-readable reason: `empty` / `no-events` / `invalid` / `invalid-line`. */
+  readonly code: string
+
+  constructor(code: string, message: string) {
     super(message)
     this.name = 'LogFormatError'
     this.code = code
@@ -47,7 +70,7 @@ export class LogFormatError extends Error {
  * @param input - `{ header, events, title?, exportedAt? }`.
  * @returns the artifact text, newline-terminated.
  */
-export function buildLogArtifact(input) {
+export function buildLogArtifact(input: LogArtifactInput): string {
   const events = Array.isArray(input.events) ? input.events : []
   const envelope = {
     kind: LOG_KIND,
@@ -71,18 +94,18 @@ export function buildLogArtifact(input) {
  *   file carried none, and the caller decides what to default.
  * @throws {LogFormatError} when the text is not a session log at all.
  */
-export function parseLogArtifact(input) {
+export function parseLogArtifact(input: string | Buffer | undefined): ParsedLog {
   const text = Buffer.isBuffer(input) ? input.toString('utf8') : String(input ?? '')
   const body = text.replace(/^\uFEFF/u, '').trim()
   if (body === '') throw new LogFormatError('empty', '文件是空的，没有可导入的内容')
 
-  const rows = body.startsWith('[') || body.startsWith('{') && !body.includes('\n') ? parseJsonDocument(body) : parseJsonLines(body)
+  const rows = body.startsWith('[') || (body.startsWith('{') && !body.includes('\n')) ? parseJsonDocument(body) : parseJsonLines(body)
   if (rows.length === 0) throw new LogFormatError('empty', '文件里没有任何记录')
 
-  const warnings = []
-  let header = {}
+  const warnings: string[] = []
+  let header: SessionHeader = {}
   let title = ''
-  const events = []
+  const events: SessionEvent[] = []
 
   for (const row of rows) {
     if (row === null || typeof row !== 'object' || Array.isArray(row)) {
@@ -93,20 +116,22 @@ export function parseLogArtifact(input) {
       if (typeof row.version === 'number' && row.version > LOG_VERSION) {
         warnings.push(`sidecar 版本 ${row.version} 高于本插件支持的 ${LOG_VERSION}，未知字段会被忽略`)
       }
-      if (row.session !== null && typeof row.session === 'object' && !Array.isArray(row.session)) header = row.session
+      if (row.session !== null && typeof row.session === 'object' && !Array.isArray(row.session)) {
+        header = row.session as SessionHeader
+      }
       if (typeof row.title === 'string') title = row.title
       continue
     }
     // A raw session artifact opens with the header as its first JSONL line.
     if (row.type === 'session' && header.id === undefined && events.length === 0) {
-      header = row
+      header = row as SessionHeader
       continue
     }
     if (typeof row.type !== 'string' || row.type === '') {
       warnings.push('跳过了一条没有 type 的记录')
       continue
     }
-    events.push(row)
+    events.push(row as SessionEvent)
   }
 
   if (events.length === 0) throw new LogFormatError('no-events', '文件里没有会话事件（只有头信息）')
@@ -120,8 +145,8 @@ export function parseLogArtifact(input) {
 }
 
 /** Parse a whole-document JSON payload (an array, or one envelope object). */
-function parseJsonDocument(text) {
-  let parsed
+function parseJsonDocument(text: string): any[] {
+  let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch {
@@ -130,18 +155,19 @@ function parseJsonDocument(text) {
   }
   if (Array.isArray(parsed)) return parsed
   if (parsed !== null && typeof parsed === 'object') {
-    if (Array.isArray(parsed.events)) return [parsed, ...parsed.events]
+    const record = parsed as { events?: unknown }
+    if (Array.isArray(record.events)) return [parsed, ...record.events]
     return [parsed]
   }
   throw new LogFormatError('invalid', '文件不是有效的 JSON 会话日志')
 }
 
 /** Parse one-record-per-line JSON, reporting the first unparsable line. */
-function parseJsonLines(text) {
-  const rows = []
+function parseJsonLines(text: string): any[] {
+  const rows: any[] = []
   const lines = text.split(/\r?\n/u)
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index].trim()
+    const line = (lines[index] ?? '').trim()
     if (line === '') continue
     try {
       rows.push(JSON.parse(line))
@@ -161,8 +187,8 @@ function parseJsonLines(text) {
  * @param parsed - the result of {@link parseLogArtifact}.
  * @returns a list of human-readable problems; empty means "worth trying".
  */
-export function inspectLog(parsed) {
-  const problems = []
+export function inspectLog(parsed: ParsedLog): string[] {
+  const problems: string[] = []
   if (!Array.isArray(parsed.events) || parsed.events.length === 0) problems.push('没有事件')
   const first = parsed.events?.[0]
   if (first !== undefined && first.type === 'session') problems.push('事件流里混进了会话头')

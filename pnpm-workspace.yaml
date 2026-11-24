@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: true
+# pnpm settings. `onlyBuiltDependencies` lives here rather than in package.json:
+# pnpm 12 no longer reads the `pnpm` field, and without this entry every
+# `pnpm install` fails with ERR_PNPM_IGNORED_BUILDS because esbuild ships a
+# postinstall script (vitest pulls it in as a dev dependency).

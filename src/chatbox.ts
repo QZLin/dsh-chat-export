@@ -13,21 +13,23 @@
 // is what `eventsFromMarkdown` already consumes - so a Chatbox file becomes a
 // session through the same emitter as everything else.
 
+import type { DialogueDocument, DialogueMessage, DialogueTurn } from './types.js'
+
 /** Decode the entities a Chatbox export can contain. */
-function decodeEntities(text) {
+function decodeEntities(text: string): string {
   return String(text ?? '')
     .replace(/&lt;/gu, '<')
     .replace(/&gt;/gu, '>')
     .replace(/&quot;/gu, '"')
     .replace(/&#39;/gu, "'")
     .replace(/&nbsp;/gu, ' ')
-    .replace(/&#x([0-9a-f]+);/giu, (_match, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/gu, (_match, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/giu, (_match: string, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/gu, (_match: string, dec: string) => String.fromCodePoint(Number(dec)))
     .replace(/&amp;/gu, '&')
 }
 
 /** Flatten one fragment of HTML into readable text. */
-function htmlToText(html) {
+function htmlToText(html: string): string {
   return decodeEntities(
     String(html ?? '')
       .replace(/<br\s*\/?>/giu, '\n')
@@ -49,7 +51,7 @@ function htmlToText(html) {
  *
  * @returns the inner HTML, or null when there is no such element.
  */
-function innerOf(html, marker) {
+function innerOf(html: string, marker: string): string | null {
   const at = html.indexOf(marker)
   if (at < 0) return null
   const open = html.indexOf('>', at)
@@ -69,7 +71,7 @@ function innerOf(html, marker) {
 }
 
 /** The page title of an HTML export, if it has one. */
-function htmlTitle(html) {
+function htmlTitle(html: string): string {
   const match = /<title>([\s\S]*?)<\/title>/iu.exec(html)
   if (match === null) return ''
   return htmlToText(match[1])
@@ -84,8 +86,8 @@ function htmlTitle(html) {
  * @param messages - `[{ role: 'user'|'assistant', text, reasoning? }]`.
  * @returns turns in the shape the importer's emitter consumes.
  */
-export function dialogueTurns(messages) {
-  const turns = []
+export function dialogueTurns(messages: readonly DialogueMessage[]): DialogueTurn[] {
+  const turns: DialogueTurn[] = []
   for (const message of messages) {
     // A message needs a body. Reasoning alone is not a message, and reasoning
     // on a user turn is not a thing at all - only the model thinks.
@@ -95,7 +97,7 @@ export function dialogueTurns(messages) {
     turns[turns.length - 1].blocks.push({
       label: isUser ? '用户' : '助手',
       text: message.text,
-      reasoning: isUser ? '' : message.reasoning,
+      reasoning: isUser ? '' : (message.reasoning ?? ''),
     })
   }
   return turns
@@ -105,14 +107,14 @@ export function dialogueTurns(messages) {
  * Read a Chatbox HTML export.
  * @returns `{ title, turns }`, or null when the page is not one.
  */
-function fromHtml(html) {
+function fromHtml(html: string): DialogueDocument | null {
   if (!html.includes('chatbox-export-message')) return null
   const chunks = html.split('class="chatbox-export-message')
-  const messages = []
+  const messages: DialogueMessage[] = []
   for (const chunk of chunks.slice(1)) {
     const label = /<b>([\s\S]*?)<\/b>/iu.exec(chunk)
     const name = label === null ? '' : htmlToText(label[1]).replace(/[:：]\s*$/u, '').toLowerCase()
-    let role = null
+    let role: DialogueMessage['role'] | null = null
     if (name === 'assistant') role = 'assistant'
     else if (name === 'user' || name === 'system') role = 'user'
     else if (chunk.includes('text-blue-500')) role = 'assistant'
@@ -134,17 +136,19 @@ function fromHtml(html) {
  *
  * @returns `{ title, turns }`, or null when the object is not a backup.
  */
-function fromJson(value) {
+function fromJson(value: any): DialogueDocument | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
-  const raw = Array.isArray(value.messages) ? value.messages : null
+  const raw: any[] | null = Array.isArray(value.messages) ? value.messages : null
   if (raw === null) return null
-  if (!raw.some((message) => message !== null && typeof message === 'object' && Array.isArray(message.contentParts))) return null
-  const messages = []
+  if (!raw.some((message) => message !== null && typeof message === 'object' && Array.isArray(message.contentParts))) {
+    return null
+  }
+  const messages: DialogueMessage[] = []
   for (const message of raw) {
     if (message === null || typeof message !== 'object') continue
-    const role = message.role === 'assistant' ? 'assistant' : 'user'
-    const texts = []
-    const thoughts = []
+    const role: DialogueMessage['role'] = message.role === 'assistant' ? 'assistant' : 'user'
+    const texts: string[] = []
+    const thoughts: string[] = []
     for (const part of Array.isArray(message.contentParts) ? message.contentParts : []) {
       if (part === null || typeof part !== 'object') continue
       const body = typeof part.text === 'string' ? part.text.trim() : ''
@@ -164,7 +168,7 @@ function fromJson(value) {
  * @param text - the file's contents.
  * @returns `{ title, turns }`, or null when this is not a Chatbox export.
  */
-export function readChatbox(text) {
+export function readChatbox(text: string | undefined): DialogueDocument | null {
   const raw = String(text ?? '')
   if (raw.trimStart().startsWith('<')) return fromHtml(raw)
   const trimmed = raw.trimStart()
@@ -177,11 +181,11 @@ export function readChatbox(text) {
 }
 
 /** Whether a JSON text looks like a Chatbox backup, for the import router. */
-export function looksLikeChatboxJson(text) {
+export function looksLikeChatboxJson(text: string | undefined): boolean {
   const trimmed = String(text ?? '').trimStart()
   if (!trimmed.startsWith('{')) return false
   try {
-    const value = JSON.parse(trimmed)
+    const value: any = JSON.parse(trimmed)
     return value !== null && typeof value === 'object' && Array.isArray(value.messages)
   } catch {
     return false

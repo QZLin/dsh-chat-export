@@ -1,6 +1,6 @@
 # dsh-chat-export bundle patch: inserts the plugin row into the profile roster.
 #
-# The node half owns the `/export-md` and `/import-session` commands and the
+# The node half owns the `/export-chat` and `/import-session` commands and the
 # authenticated `/api/dsh-chat-export.*` routes (transcript read, pending command
 # request, directory save, Markdown preview, session import); the browser half
 # (exports "./client") mounts the Session-header "导出文字稿" button, its option

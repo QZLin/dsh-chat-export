@@ -18,6 +18,64 @@
 //   5. Tool calls are recorded twice - inside the assistant message and as
 //      `tool/call` events - so only one of them is rendered.
 
+import type { ExportOptions } from './options.js'
+import type {
+  AssistantEntry,
+  AttachmentRef,
+  AttachmentSink,
+  MessagePart,
+  SessionEvent,
+  SessionHeader,
+  SessionUsage,
+  StepUsage,
+  SystemEntry,
+  ToolEntry,
+  ToolResult,
+  Transcript,
+  TranscriptCounts,
+  TranscriptEntry,
+  TurnEntry,
+  UserEntry,
+} from './types.js'
+
+/** One `append`/`replace` surface replacement, as folded. */
+export interface SurfaceReplacement {
+  seq: number
+  startSeq: number
+  endSeq: number
+  shadowed: number[]
+}
+
+/** The model-visible surface of a whole log. */
+export interface SurfaceFold {
+  nodes: number[]
+  replacements: SurfaceReplacement[]
+  shadowed: Set<number>
+}
+
+/** A body truncated at a line boundary. */
+export interface TruncatedBody {
+  text: string
+  truncated: boolean
+  totalChars: number
+  totalLines: number
+  keptLines: number
+}
+
+/** What one tool result content array yields. */
+export interface ToolResultContent {
+  text: string
+  images: AttachmentRef[]
+}
+
+/** A queued inbox message waiting for the boundary it belongs to. */
+interface PendingInserted {
+  message: Record<string, any>
+  human: boolean
+  at: number
+  target: string
+}
+
 /**
  * The durable message id an event carries, whichever shape it uses.
  *
@@ -28,7 +86,7 @@
  * @param event - one raw session event.
  * @returns the message id, or undefined when the event carries none.
  */
-export function durableMessageId(event) {
+export function durableMessageId(event: SessionEvent | undefined): string | undefined {
   const data = event?.data ?? {}
   if (event?.type === 'user/message') return typeof data.id === 'string' ? data.id : undefined
   if (event?.type === 'assistant/message') {
@@ -58,31 +116,35 @@ const SPLICED_ROLES = new Set(['user'])
  * @returns `{ nodes, replacements, shadowed }` where `shadowed` is the set of
  *   seqs no longer in the current model surface.
  */
-export function foldSurface(events) {
-  const nodes = []
-  const replacements = []
-  const shadowed = new Set()
+export function foldSurface(events: readonly SessionEvent[]): SurfaceFold {
+  const nodes: number[] = []
+  const replacements: SurfaceReplacement[] = []
+  const shadowed = new Set<number>()
   for (const event of events) {
     const op = event.surfaceOp
     if (op === undefined) continue
     if (op === 'append') {
-      nodes.push(event.seq)
+      nodes.push(event.seq ?? 0)
       continue
     }
-    if (op === null || typeof op !== 'object' || op.op !== 'replace') continue
-    const startIdx = nodes.indexOf(op.startSeq)
-    const endIdx = nodes.indexOf(op.endSeq)
+    if (op === null || typeof op !== 'object') continue
+    const replacement = op as { op?: unknown; startSeq?: number; endSeq?: number }
+    if (replacement.op !== 'replace') continue
+    const startSeq = Number(replacement.startSeq)
+    const endSeq = Number(replacement.endSeq)
+    const startIdx = nodes.indexOf(startSeq)
+    const endIdx = nodes.indexOf(endSeq)
     if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) continue
     const removed = nodes.slice(startIdx, endIdx + 1)
     for (const seq of removed) shadowed.add(seq)
-    nodes.splice(startIdx, endIdx - startIdx + 1, event.seq)
-    replacements.push({ seq: event.seq, startSeq: op.startSeq, endSeq: op.endSeq, shadowed: removed })
+    nodes.splice(startIdx, endIdx - startIdx + 1, event.seq ?? 0)
+    replacements.push({ seq: event.seq ?? 0, startSeq, endSeq, shadowed: removed })
   }
   return { nodes, replacements, shadowed }
 }
 
 /** Narrow a message content value to an array. */
-function contentOf(value) {
+function contentOf(value: unknown): any[] {
   return Array.isArray(value) ? value : []
 }
 
@@ -92,7 +154,7 @@ function contentOf(value) {
  * A `tool-result` block carries the flag on itself; a plain `text` block does
  * not, so the event-level `data.error` remains the other source of truth.
  */
-function isErrorBlock(block) {
+function isErrorBlock(block: any): boolean {
   if (block === null || typeof block !== 'object') return false
   if (block.isError === true) return true
   return Array.isArray(block.content) ? block.content.some(isErrorBlock) : false
@@ -103,10 +165,10 @@ function isErrorBlock(block) {
  * @param content - the `content` array of one `tool-result` block.
  * @returns `{ text, images, isError }`.
  */
-export function readToolResultContent(content) {
-  const chunks = []
-  const images = []
-  const walk = (blocks) => {
+export function readToolResultContent(content: unknown): ToolResultContent {
+  const chunks: string[] = []
+  const images: AttachmentRef[] = []
+  const walk = (blocks: unknown): void => {
     for (const block of contentOf(blocks)) {
       if (block === null || typeof block !== 'object') continue
       if (block.type === 'text') chunks.push(String(block.text ?? ''))
@@ -125,7 +187,7 @@ export function readToolResultContent(content) {
  * @param limit - maximum characters to keep; `0` disables the limit.
  * @returns `{ text, truncated, totalChars, totalLines, keptLines }`.
  */
-export function truncateBody(text, limit) {
+export function truncateBody(text: unknown, limit: number): TruncatedBody {
   const value = String(text ?? '')
   const totalChars = value.length
   const totalLines = value === '' ? 0 : value.split('\n').length
@@ -144,17 +206,8 @@ export function truncateBody(text, limit) {
   }
 }
 
-/** Message id of one event, across the carriers that carry one. */
-function messageIdOf(event) {
-  const data = event.data
-  if (data === null || typeof data !== 'object') return undefined
-  if (event.type === 'user/message') return typeof data.id === 'string' ? data.id : undefined
-  const message = data.message
-  return message !== null && typeof message === 'object' && typeof message.id === 'string' ? message.id : undefined
-}
-
 /** Turn an attachment reference into a stable identity for de-duplication. */
-export function attachmentKey(ref) {
+export function attachmentKey(ref: AttachmentRef): string {
   return `${String(ref.attachmentId)}\u0000${String(ref.name ?? '')}`
 }
 
@@ -169,8 +222,8 @@ export function attachmentKey(ref) {
  * @param event - one raw session event.
  * @param into - `{ images: Map, files: Map }` accumulators.
  */
-export function collectAttachments(event, into) {
-  const walk = (blocks) => {
+export function collectAttachments(event: SessionEvent, into: AttachmentSink): AttachmentSink {
+  const walk = (blocks: unknown): void => {
     for (const block of contentOf(blocks)) {
       if (block === null || typeof block !== 'object') continue
       if (block.type === 'image' && block.attachment) into.images.set(attachmentKey(block.attachment), block.attachment)
@@ -192,15 +245,15 @@ export function collectAttachments(event, into) {
 }
 
 /** Collect every attachment reference across a whole log. */
-export function collectAttachmentsOf(events) {
-  const into = { images: new Map(), files: new Map() }
+export function collectAttachmentsOf(events: readonly SessionEvent[]): AttachmentSink {
+  const into: AttachmentSink = { images: new Map(), files: new Map() }
   for (const event of events) collectAttachments(event, into)
   return into
 }
 
 /** Convert one message content array into renderable parts. */
-function partsOfContent(content, options, attachmentSink) {
-  const parts = []
+function partsOfContent(content: unknown, options: ExportOptions, attachmentSink: AttachmentSink): MessagePart[] {
+  const parts: MessagePart[] = []
   for (const block of contentOf(content)) {
     if (block === null || typeof block !== 'object') continue
     if (block.type === 'text') {
@@ -237,13 +290,13 @@ function partsOfContent(content, options, attachmentSink) {
 }
 
 /** Whether one message source came from a human typing. */
-function isHumanSource(source) {
+function isHumanSource(source: any): boolean {
   const kind = source !== null && typeof source === 'object' ? source.kind : undefined
-  return kind === undefined || kind === null || HUMAN_SOURCE_KINDS.has(kind)
+  return kind === undefined || kind === null || HUMAN_SOURCE_KINDS.has(String(kind))
 }
 
 /** A short human label for one injected message's producer. */
-function originOf(source) {
+function originOf(source: any): string {
   if (source === null || typeof source !== 'object') return ''
   const kind = String(source.kind ?? '')
   const detail = source.plugin ?? source.form ?? source.rpcId
@@ -251,13 +304,18 @@ function originOf(source) {
 }
 
 /** `provider/model` for one assistant message, or an empty string. */
-function modelOf(message) {
+function modelOf(message: any): string {
   const source = message !== null && typeof message === 'object' ? message.source : undefined
   if (source === null || typeof source !== 'object') return ''
   const provider = source.provider === undefined ? '' : String(source.provider)
   const model = source.model === undefined ? '' : String(source.model)
   if (provider === '' && model === '') return ''
   return provider === '' ? model : `${provider}/${model}`
+}
+
+/** Whether one part is an attachment, so it can be counted once. */
+function isAttachmentPart(part: MessagePart): part is Extract<MessagePart, { type: 'image' | 'file' }> {
+  return part.type === 'image' || part.type === 'file'
 }
 
 /**
@@ -270,44 +328,43 @@ function modelOf(message) {
  *   attachment, used by the host half to know which bytes to load.
  * @returns the transcript model consumed by the Markdown and HTML renderers.
  */
-export function buildTranscript(header, events, options, attachmentSink = { images: new Map(), files: new Map() }) {
+export function buildTranscript(
+  header: SessionHeader | undefined,
+  events: readonly SessionEvent[] | undefined,
+  options: ExportOptions,
+  attachmentSink: AttachmentSink = { images: new Map(), files: new Map() },
+): Transcript {
   const log = Array.isArray(events) ? events : []
   const surface = options.scope === 'surface' ? foldSurface(log) : undefined
 
-  const droppedBySurface = (event) => surface !== undefined && SURFACE_TYPES.has(event.type) && surface.shadowed.has(event.seq)
+  const droppedBySurface = (event: SessionEvent): boolean =>
+    surface !== undefined && SURFACE_TYPES.has(event.type) && surface.shadowed.has(event.seq ?? -1)
 
   // Ids of messages a surface replacement removed. The durable message id is the
   // join key between a `user/message` event and the inbox's spliced copy of the
   // same message, and only the event carries a surface op - so without this set
   // a compacted-away prompt comes straight back in through the spliced record.
-  const shadowedMessageIds = new Set()
+  const shadowedMessageIds = new Set<string>()
   if (surface !== undefined) {
     for (const event of log) {
-      if (!surface.shadowed.has(event.seq)) continue
+      if (!surface.shadowed.has(event.seq ?? -1)) continue
       const id = durableMessageId(event)
       if (id !== undefined) shadowedMessageIds.add(id)
     }
   }
 
-  const callIdsDeclared = new Set()
-  for (const event of log) {
-    if (event.type === 'tool/call' && typeof event.data?.callId === 'string') callIdsDeclared.add(event.data.callId)
-  }
+  const entries: TranscriptEntry[] = []
+  const toolsByCallId = new Map<string, ToolEntry>()
+  const seenMessageIds = new Set<string>()
+  const seenAttachmentKeys = new Set<string>()
 
-  const entries = []
-  const toolsByCallId = new Map()
-  const seenMessageIds = new Set()
-  const seenAttachmentKeys = new Set()
-
-  const counts = {
+  const counts: TranscriptCounts = {
     turns: 0,
     steps: 0,
     userMessages: 0,
     humanMessages: 0,
     injectedMessages: 0,
-    /** Assistant rows actually rendered; see `assistantSteps` for the raw count. */
     assistantMessages: 0,
-    /** Every assistant step in the log, including steps with nothing to render. */
     assistantSteps: 0,
     toolCalls: 0,
     reasoningBlocks: 0,
@@ -316,7 +373,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
     systems: 0,
     notes: 0,
   }
-  const usage = {
+  const usage: SessionUsage = {
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -325,23 +382,23 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
     totalTokens: 0,
     reportedSteps: 0,
   }
-  const models = []
-  const engines = new Set()
+  const models: string[] = []
+  const engines = new Set<string>()
 
   let title = ''
   let updatedAt = header !== undefined && typeof header.createdAt === 'number' ? header.createdAt : 0
-  let currentTurn = null
-  let turnEntry = null
+  let currentTurn: number | null = null
+  let turnEntry: TurnEntry | null = null
   let retriesInTurn = 0
-  const stepStarts = new Map()
+  const stepStarts = new Map<string, number>()
 
-  const note = (event, text, level = 'info') => {
+  const note = (event: { seq?: number; time?: number }, text: string, level: 'info' | 'warn' = 'info'): void => {
     counts.notes += 1
     entries.push({ kind: 'note', at: Number(event.time ?? 0), seq: event.seq, text, level })
   }
 
-  const noteAttachment = (part) => {
-    if (part.type === 'image' || part.type === 'file') {
+  const noteAttachment = (part: MessagePart): void => {
+    if (isAttachmentPart(part)) {
       const key = attachmentKey(part.ref)
       if (seenAttachmentKeys.has(key)) return
       seenAttachmentKeys.add(key)
@@ -350,7 +407,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
     }
   }
 
-  const pushUserEntry = (event, message, human) => {
+  const pushUserEntry = (event: { seq?: number; time?: number }, message: Record<string, any>, human: boolean): void => {
     if (options.userInput === false) return
     const id = typeof message.id === 'string' ? message.id : undefined
     if (id !== undefined) {
@@ -367,7 +424,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
     if (human) counts.humanMessages += 1
     else counts.injectedMessages += 1
     for (const part of parts) noteAttachment(part)
-    entries.push({
+    const entry: UserEntry = {
       kind: 'user',
       at: Number(event.time ?? 0),
       seq: event.seq,
@@ -377,11 +434,12 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
       origin: human ? '' : originOf(source),
       turn: currentTurn,
       parts,
-    })
+    }
+    entries.push(entry)
   }
 
   /** Inbox messages waiting for the boundary their `target` names. */
-  let pendingInserted = []
+  let pendingInserted: PendingInserted[] = []
 
   /**
    * Release queued inbox messages at the boundary they belong to.
@@ -393,9 +451,9 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
    * @param boundarySeq - seq of the releasing `turn/start` or `step/start`.
    * @param onlyTarget - when set, release just this target; otherwise release all.
    */
-  const flushInserted = (boundarySeq, onlyTarget) => {
+  const flushInserted = (boundarySeq: number, onlyTarget?: string): void => {
     if (pendingInserted.length === 0) return
-    const remaining = []
+    const remaining: PendingInserted[] = []
     for (const item of pendingInserted) {
       if (onlyTarget !== undefined && item.target !== onlyTarget) {
         remaining.push(item)
@@ -414,7 +472,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
     if (event.type === 'turn/start') {
       currentTurn = typeof data?.turn === 'number' ? data.turn : null
       counts.turns += 1
-      turnEntry = {
+      const turn: TurnEntry = {
         kind: 'turn',
         index: currentTurn,
         at: time,
@@ -426,8 +484,9 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
         durationMs: null,
         reason: null,
       }
-      entries.push(turnEntry)
-      flushInserted(event.seq)
+      turnEntry = turn
+      entries.push(turn)
+      flushInserted(event.seq ?? 0)
       continue
     }
 
@@ -438,7 +497,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
         retriesInTurn = 0
       }
       if (turnEntry !== null && turnEntry.endSeq === null) {
-        turnEntry.endSeq = event.seq
+        turnEntry.endSeq = event.seq ?? null
         turnEntry.durationMs = time - turnEntry.at
         turnEntry.reason = reason
       }
@@ -449,7 +508,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
     if (event.type === 'step/start') {
       counts.steps += 1
       stepStarts.set(`${data?.turn}:${data?.step}`, time)
-      flushInserted(event.seq, 'next-step')
+      flushInserted(event.seq ?? 0, 'next-step')
       continue
     }
 
@@ -490,7 +549,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
       if (options.modelOutput === false) continue
       const message = data?.message ?? {}
       const parts = partsOfContent(message.content, options, attachmentSink)
-      const messageUsage = data?.usage
+      const messageUsage: StepUsage | null = data?.usage ?? null
       if (messageUsage !== null && typeof messageUsage === 'object') {
         usage.inputTokens += Number(messageUsage.inputTokens ?? 0)
         usage.outputTokens += Number(messageUsage.outputTokens ?? 0)
@@ -512,7 +571,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
         models.push(model)
       }
       for (const part of parts) {
-        if (part.type === 'image' || part.type === 'file') noteAttachment(part)
+        if (isAttachmentPart(part)) noteAttachment(part)
         if (part.type === 'reasoning') counts.reasoningBlocks += 1
       }
       counts.assistantSteps += 1
@@ -525,25 +584,26 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
       counts.assistantMessages += 1
       const stepKey = `${data?.turn}:${data?.step}`
       const stepStart = stepStarts.get(stepKey)
-      entries.push({
+      const entry: AssistantEntry = {
         kind: 'assistant',
         at: time,
         seq: event.seq,
         turn: typeof data?.turn === 'number' ? data.turn : currentTurn,
         step: typeof data?.step === 'number' ? data.step : null,
         model,
-        usage: messageUsage ?? null,
+        usage: messageUsage,
         interrupted: data?.interrupted === true,
         latencyMs: stepStart === undefined ? null : time - stepStart,
         parts,
-      })
+      }
+      entries.push(entry)
       continue
     }
 
     if (event.type === 'tool/call') {
       const callId = String(data?.callId ?? '')
       counts.toolCalls += 1
-      const entry = {
+      const entry: ToolEntry = {
         kind: 'tool',
         at: time,
         seq: event.seq,
@@ -603,7 +663,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
         }
       }
       const failure = data?.error
-      entry.result = {
+      const result: ToolResult = {
         text: shortened.text,
         truncated: shortened.truncated,
         totalChars: shortened.totalChars,
@@ -612,6 +672,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
         errorName: failure !== null && typeof failure === 'object' ? String(failure.name ?? '') : '',
         images,
       }
+      entry.result = result
       entry.durationMs = time - entry.at
       continue
     }
@@ -621,17 +682,21 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
       if (droppedBySurface(event)) continue
       const message = data?.message ?? {}
       const parts = partsOfContent(message.content, options, attachmentSink)
-      const text = parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n')
+      const text = parts
+        .filter((part): part is Extract<MessagePart, { type: 'text' }> => part.type === 'text')
+        .map((part) => part.text)
+        .join('\n')
       if (text === '') continue
       counts.systems += 1
-      entries.push({
+      const entry: SystemEntry = {
         kind: 'system',
         at: time,
         seq: event.seq,
         turn: typeof data?.turn === 'number' ? data.turn : currentTurn,
         step: typeof data?.step === 'number' ? data.step : null,
         text,
-      })
+      }
+      entries.push(entry)
       continue
     }
 
@@ -670,7 +735,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
   // Anything still queued belongs to a boundary the log never reached (the
   // session simply ended); it is still part of the conversation.
   if (pendingInserted.length > 0) {
-    const lastSeq = log.length > 0 ? log[log.length - 1].seq : 0
+    const lastSeq = log.length > 0 ? (log[log.length - 1].seq ?? 0) : 0
     flushInserted(lastSeq)
   }
 
@@ -684,7 +749,7 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
       if (block?.type !== 'tool-call') continue
       const callId = String(block.id ?? '')
       if (callId === '' || toolsByCallId.has(callId)) continue
-      const entry = {
+      const entry: ToolEntry = {
         kind: 'tool',
         at: Number(event.time ?? 0),
         seq: event.seq,
@@ -707,12 +772,12 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
   // a seq (a turn heading and the inbox message it opens, or an assistant step
   // and a tool call recovered from its content) keep insertion order instead of
   // being reordered by their timestamps.
-  entries.sort((left, right) => left.seq - right.seq)
+  entries.sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0))
 
   if (title === '') {
-    const firstHuman = entries.find((entry) => entry.kind === 'user' && entry.human)
+    const firstHuman = entries.find((entry): entry is UserEntry => entry.kind === 'user' && entry.human)
     if (firstHuman !== undefined) {
-      const text = firstHuman.parts.find((part) => part.type === 'text')
+      const text = firstHuman.parts.find((part): part is Extract<MessagePart, { type: 'text' }> => part.type === 'text')
       if (text !== undefined) title = text.text.split('\n')[0].slice(0, 80)
     }
   }
@@ -737,6 +802,6 @@ export function buildTranscript(header, events, options, attachmentSink = { imag
 }
 
 /** Count the entries of one kind. */
-export function countEntries(transcript, kind) {
+export function countEntries(transcript: Transcript, kind: TranscriptEntry['kind']): number {
   return transcript.entries.filter((entry) => entry.kind === kind).length
 }

@@ -13,13 +13,13 @@
 // `commands`, `connection`, `fs`, and the session services are all resolved
 // through the cordis context at call time, so the plugin loads on any profile
 // and reports a clear failure instead of breaking the boot when one is absent.
+import { posix, win32 } from 'node:path'
 import {
   API_PREFIX,
   COMMAND_HINT,
   contentDisposition,
   isTextFormat,
   defaultOptions,
-  extensionFor,
   exportFilename,
   optionsFromQuery,
   optionsToQuery,
@@ -27,14 +27,49 @@ import {
   PLUGIN_ID,
   tokenize,
 } from './options.js'
+import type { ExportOptions, Format } from './options.js'
 import { produceExport, dataUri } from './export.js'
-import { exportServices, readFileBytes, readImageBytes, readSessionLog, readSessionTitle, writeTextFile } from './sources.js'
+import {
+  exportServices,
+  readFileBytes,
+  readImageBytes,
+  readSessionLog,
+  readSessionTitle,
+  sessionSandboxMode,
+  writeTextFile,
+} from './sources.js'
+import type { ExportServices } from './types.js'
 import { parseLogArtifact } from './log.js'
-import { ImportError, createImportedSession, eventsFromDialogue, eventsFromMarkdown, importZipAssets, newSessionId, planImport, rewriteAttachmentRefs } from './import.js'
+import {
+  ImportError,
+  createImportedSession,
+  eventsFromDialogue,
+  eventsFromMarkdown,
+  importZipAssets,
+  newSessionId,
+  planImport,
+  rewriteAttachmentRefs,
+} from './import.js'
 import { looksLikeChatboxJson } from './chatbox.js'
 import { loadSubagents } from './subagents.js'
-import { convertDeepseekSession, fileEntriesOf, looksLikeDeepseekExport, rankSessions, readDeepseekExport } from './deepseek.js'
+import {
+  convertDeepseekSession,
+  fileEntriesOf,
+  looksLikeDeepseekExport,
+  rankSessions,
+  readDeepseekExport,
+} from './deepseek.js'
 import { readZip } from './zip.js'
+import type {
+  CommandInvocation,
+  CommandResult,
+  ExportArtifact,
+  HostContext,
+  SaveResult,
+  SessionEvent,
+  SessionHeader,
+  SessionLog,
+} from './types.js'
 
 /** Cordis plugin name. */
 export const name = PLUGIN_ID
@@ -52,16 +87,45 @@ const PENDING_TTL_MS = 5 * 60 * 1000
 /** Preview bodies are capped so opening the dialog cannot pull a huge document. */
 const DEFAULT_PREVIEW_CHARS = 120_000
 
-/** Default configuration. */
-const DEFAULT_CONFIG = {
+/** One pending command request, waiting for the browser half to pick it up. */
+interface PendingRequest {
+  options: ExportOptions
+  save: string | null
+  at: number
+}
+
+/** The plugin's mutable state for one host instance. */
+interface PluginState {
+  pending: Map<string, PendingRequest>
+}
+
+/** One request, after the query string and any pending command are merged. */
+interface ResolvedRequest {
+  sessionId: string
+  options: ExportOptions
+  save: string | null
+}
+
+/** Plugin configuration. */
+export interface PluginConfig {
   /** Directory a bare `--save` writes into, relative to the session working directory. */
+  defaultSaveDir: string
+  /** Character cap on a preview body. */
+  previewChars: number
+}
+
+/** Default configuration. */
+const DEFAULT_CONFIG: PluginConfig = {
   defaultSaveDir: 'dsh-chat-exports',
   previewChars: DEFAULT_PREVIEW_CHARS,
 }
 
 /** Every shape of request failure this plugin reports. */
 class ExportError extends Error {
-  constructor(status, code, message) {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
     super(message)
     this.name = 'ExportError'
     this.status = status
@@ -70,7 +134,7 @@ class ExportError extends Error {
 }
 
 /** A JSON response. */
-function json(body, status = 200) {
+function json(body: unknown, status = 200): Response {
   return new Response(`${JSON.stringify(body, null, 2)}\n`, {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -78,12 +142,12 @@ function json(body, status = 200) {
 }
 
 /** A plain-text failure response. */
-function fail(status, code, message) {
+function fail(status: number, code: string, message: string): Response {
   return json({ ok: false, code, error: message }, status)
 }
 
 /** Validate a session id shape before it reaches any service. */
-function requireSessionId(value) {
+function requireSessionId(value: string | null | undefined): string {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ExportError(400, 'invalid', 'sessionId is required')
   }
@@ -95,7 +159,7 @@ function requireSessionId(value) {
 }
 
 /** Read the JSON body of a POST request. */
-async function readJsonBody(request) {
+async function readJsonBody(request: Request): Promise<Record<string, any>> {
   try {
     const text = await request.text()
     if (text.trim() === '') return {}
@@ -117,7 +181,7 @@ async function readJsonBody(request) {
  * @param searchParams - the request query.
  * @returns `{ sessionId, options, save }`.
  */
-function resolveRequest(state, searchParams) {
+function resolveRequest(state: PluginState, searchParams: URLSearchParams): ResolvedRequest {
   const sessionId = requireSessionId(searchParams.get('sessionId'))
   const fromQuery = optionsFromQuery(searchParams)
   if (fromQuery.errors.length > 0) throw new ExportError(400, 'invalid', fromQuery.errors.join('; '))
@@ -127,7 +191,9 @@ function resolveRequest(state, searchParams) {
 
   if (searchParams.get('usePending') === '1') {
     const pending = takePending(state, sessionId)
-    if (pending === undefined) throw new ExportError(409, 'no-pending', 'the export request expired; run the command again')
+    if (pending === undefined) {
+      throw new ExportError(409, 'no-pending', 'the export request expired; run the command again')
+    }
     // The query wins where it is explicit, so the browser can still narrow a
     // pending request (for example by forcing a format from the dialog).
     options = { ...pending.options, ...explicitKeys(searchParams, fromQuery.options) }
@@ -138,24 +204,41 @@ function resolveRequest(state, searchParams) {
 }
 
 /** The option keys the query actually set, so defaults never override a pending request. */
-function explicitKeys(searchParams, parsed) {
-  const keys = new Set(['format'])
-  for (const key of ['thinking', 'tools', 'system', 'injected', 'timestamps', 'usage', 'scope', 'images', 'toolResultLimit', 'withLog']) {
+function explicitKeys(searchParams: URLSearchParams, parsed: ExportOptions): Partial<ExportOptions> {
+  const keys = new Set<keyof ExportOptions>(['format'])
+  // Every option a request can carry, not just the ones with a command flag:
+  // the dialog's form must be able to narrow a pending request (and itself).
+  const optional: Array<keyof ExportOptions> = [
+    'userInput',
+    'modelOutput',
+    'thinking',
+    'tools',
+    'system',
+    'injected',
+    'timestamps',
+    'usage',
+    'scope',
+    'images',
+    'toolResultLimit',
+    'subagents',
+    'withLog',
+  ]
+  for (const key of optional) {
     if (searchParams.get(key) !== null) keys.add(key)
   }
-  const out = {}
-  for (const key of keys) out[key] = parsed[key]
+  const out: Partial<ExportOptions> = {}
+  for (const key of keys) out[key] = parsed[key] as never
   return out
 }
 
 /** Remember the request a command line parsed to, for the browser half to pick up. */
-function putPending(state, sessionId, request) {
+function putPending(state: PluginState, sessionId: string, request: { options: ExportOptions; save: string | null }): void {
   state.pending.set(sessionId, { ...request, at: Date.now() })
   sweepPending(state)
 }
 
 /** Take (and consume) a pending request. */
-function takePending(state, sessionId) {
+function takePending(state: PluginState, sessionId: string): PendingRequest | undefined {
   const entry = state.pending.get(sessionId)
   if (entry === undefined) return undefined
   state.pending.delete(sessionId)
@@ -164,7 +247,7 @@ function takePending(state, sessionId) {
 }
 
 /** Drop expired pending requests. */
-function sweepPending(state) {
+function sweepPending(state: PluginState): void {
   const now = Date.now()
   for (const [key, entry] of state.pending) {
     if (now - entry.at > PENDING_TTL_MS) state.pending.delete(key)
@@ -174,12 +257,15 @@ function sweepPending(state) {
 /**
  * Build one export artifact for a request.
  * @param ctx - host context.
- * @param state - plugin state.
  * @param resolved - `{ sessionId, options, save }`.
  * @param signal - request cancellation.
  * @returns `{ artifact, log }`.
  */
-async function buildArtifact(ctx, state, resolved, signal) {
+async function buildArtifact(
+  ctx: HostContext,
+  resolved: ResolvedRequest,
+  signal: AbortSignal | undefined,
+): Promise<{ artifact: ExportArtifact; log: SessionLog }> {
   const services = exportServices(ctx)
   const log = await readSessionLog(services, resolved.sessionId, signal)
   if (log === undefined) throw new ExportError(404, 'session-not-found', 'no stored log was found for this session')
@@ -187,9 +273,8 @@ async function buildArtifact(ctx, state, resolved, signal) {
   const title = await readSessionTitle(services, resolved.sessionId, log.events, signal)
   // Subagent conversations live in their own session files, so they have to be
   // found and read separately; the parent log only knows they were delegated.
-  const subagents = resolved.options.subagents === false
-    ? []
-    : await loadSubagents(ctx, services, resolved.sessionId, signal)
+  const subagents =
+    resolved.options.subagents === false ? [] : await loadSubagents(ctx, services, resolved.sessionId, signal)
   const artifact = await produceExport({
     header: log.header,
     events: log.events,
@@ -203,11 +288,15 @@ async function buildArtifact(ctx, state, resolved, signal) {
 }
 
 /** Absolute target directory for a save request. */
-function resolveSaveDirectory(save, artifact, log, config) {
+function resolveSaveDirectory(save: string | null, log: SessionLog, config: PluginConfig): string {
   const base = typeof save === 'string' && save !== '' ? save : config.defaultSaveDir
-  if (base.startsWith('/')) return base
-  const cwd = log.header !== undefined && typeof log.header.cwd === 'string' && log.header.cwd !== '' ? log.header.cwd : process.cwd()
-  return `${cwd.replace(/\/+$/u, '')}/${base}`
+  if (posix.isAbsolute(base) || win32.isAbsolute(base)) return base
+  const cwd =
+    log.header !== undefined && typeof log.header.cwd === 'string' && log.header.cwd !== ''
+      ? log.header.cwd
+      : process.cwd()
+  const paths = /^[A-Za-z]:[\\/]|^\\\\/u.test(cwd) ? win32 : posix
+  return paths.join(cwd, base)
 }
 
 /**
@@ -218,7 +307,14 @@ function resolveSaveDirectory(save, artifact, log, config) {
  * sandbox policy the session is running under. A ZIP therefore stays a
  * download, which is reported as such rather than silently producing nothing.
  */
-async function saveArtifact(ctx, services, resolved, artifact, log, config, signal) {
+async function saveArtifact(
+  services: ExportServices,
+  resolved: ResolvedRequest,
+  artifact: ExportArtifact,
+  log: SessionLog,
+  config: PluginConfig,
+  signal: AbortSignal | undefined,
+): Promise<SaveResult> {
   if (!isTextFormat(artifact.format)) {
     throw new ExportError(
       400,
@@ -226,23 +322,52 @@ async function saveArtifact(ctx, services, resolved, artifact, log, config, sign
       '保存到目录只支持 Markdown / HTML / 纯文本；ZIP 请用浏览器下载（宿主 ctx.fs 没有二进制写入）',
     )
   }
-  const directory = resolveSaveDirectory(resolved.save, artifact, log, config)
-  const extension = extensionFor(artifact.format)
+  const directory = resolveSaveDirectory(resolved.save, log, config)
   const filename = exportFilename(artifact.format, artifact.transcript.meta.title, artifact.transcript.meta.createdAt)
-  const path = `${directory.replace(/\/+$/u, '')}/${filename}`
+  const paths = /^[A-Za-z]:[\\/]|^\\\\/u.test(directory) ? win32 : posix
+  const path = paths.join(directory, filename)
   const text = artifact.buffer.toString('utf8')
-  const written = await writeTextFile(services, path, text, signal)
-  return { ok: true, path: written.path, operation: written.operation, bytes: Buffer.byteLength(text), format: artifact.format, filename }
+  const written = await writeTextFile(services, path, text, signal, {
+    sessionId: resolved.sessionId,
+    mode: sessionSandboxMode(log.events),
+  })
+  return {
+    ok: true,
+    path: written.path,
+    operation: written.operation,
+    bytes: Buffer.byteLength(text),
+    format: artifact.format,
+    filename,
+  }
 }
 
-/** Parse one `/export-md` line. */
-function parseCommand(invocation) {
+/** Parse one `/export-chat` line. */
+function parseCommand(invocation: CommandInvocation) {
   const parsed = parseCommandInput(invocation.rawInput ?? '')
   return parsed
 }
 
+/** How each format is named in the command's confirmation line. */
+const FORMAT_LABELS: Record<Format, string> = {
+  md: 'Markdown',
+  html: 'HTML',
+  zip: 'ZIP',
+  txt: '纯文本',
+  log: '会话日志',
+}
+
 /** Human-facing help for the import command. */
 const IMPORT_HINT = '<文件路径> [--cwd=目录] [--title=标题] [--md|--log] [--dry]'
+
+/** One parsed `/import-session` line. */
+export interface ParsedImportInput {
+  path?: string
+  cwd?: string
+  title?: string
+  kind?: 'markdown' | 'log'
+  dryRun: boolean
+  errors: string[]
+}
 
 /**
  * Parse one `/import-session` line.
@@ -253,12 +378,12 @@ const IMPORT_HINT = '<文件路径> [--cwd=目录] [--title=标题] [--md|--log]
  * @param rawInput - exact text after the command name.
  * @returns `{ path, cwd, title, kind, dryRun, errors }`.
  */
-export function parseImportInput(rawInput) {
-  const errors = []
-  let path
-  let cwd
-  let title
-  let kind
+export function parseImportInput(rawInput: string | undefined): ParsedImportInput {
+  const errors: string[] = []
+  let path: string | undefined
+  let cwd: string | undefined
+  let title: string | undefined
+  let kind: 'markdown' | 'log' | undefined
   let dryRun = false
 
   for (const token of tokenize(rawInput ?? '')) {
@@ -300,7 +425,11 @@ export function parseImportInput(rawInput) {
 }
 
 /** Which reader a file needs, from its extension and then its first character. */
-export function detectImportKind(path, text, forced) {
+export function detectImportKind(
+  path: string | undefined,
+  text: string,
+  forced: 'markdown' | 'log' | undefined,
+): 'markdown' | 'log' {
   if (forced === 'log' || forced === 'markdown') return forced
   const lower = String(path ?? '').toLowerCase()
   if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) return 'markdown'
@@ -314,13 +443,29 @@ export function detectImportKind(path, text, forced) {
 }
 
 /** Read one import source through the sandbox-aware `ctx.fs`. */
-async function readImportFile(ctx, path, signal) {
+async function readImportFile(ctx: HostContext, path: string, signal?: AbortSignal): Promise<string> {
   const fs = ctx.get('fs')
   if (fs === undefined || typeof fs.resolve !== 'function' || typeof fs.readText !== 'function') {
     throw new ImportError('no-fs', '宿主没有挂载 fs 服务，无法读取文件；请改用导入接口直接上传内容', 503)
   }
   const target = await fs.resolve(path, { signal })
   return fs.readText(target, signal)
+}
+
+/** What one import reports back. */
+export interface ImportSummary {
+  ok: true
+  dryRun: boolean
+  kind: string
+  sessionId: string | undefined
+  title: string
+  eventCount: number
+  warnings: string[]
+  attached?: boolean
+  turns?: number
+  messages?: number
+  workspace?: string
+  [key: string]: unknown
 }
 
 /**
@@ -330,23 +475,37 @@ async function readImportFile(ctx, path, signal) {
  * @param request - `{ text, path?, kind?, cwd?, title?, dryRun?, attach?, signal? }`.
  * @returns a JSON-ready summary.
  */
-export async function runImport(ctx, request) {
+export async function runImport(
+  ctx: HostContext,
+  request: {
+    text?: string
+    path?: string
+    kind?: 'markdown' | 'log'
+    cwd?: string
+    title?: string
+    dryRun?: boolean
+    attach?: boolean
+    signal?: AbortSignal
+  },
+): Promise<ImportSummary> {
   const text = String(request.text ?? '')
   if (text.trim() === '') throw new ImportError('empty', '没有可导入的内容')
   const kind = detectImportKind(request.path, text, request.kind)
   const now = Date.now()
 
-  const parsed = kind === 'markdown'
-    ? (() => {
-        const built = eventsFromMarkdown(text, { now })
-        return { header: {}, events: built.events, title: built.title, warnings: built.warnings }
-      })()
-    : parseLogArtifact(text)
+  const parsed =
+    kind === 'markdown'
+      ? ((): { header: SessionHeader; events: SessionEvent[]; title: string; warnings: string[] } => {
+          const built = eventsFromMarkdown(text, { now })
+          return { header: {}, events: built.events, title: built.title, warnings: built.warnings }
+        })()
+      : parseLogArtifact(text)
 
   // An explicit --cwd wins. Otherwise the session keeps the directory it was
   // recorded in, which is what makes a self-import land back where it belongs;
   // a log from another machine can override it with --cwd.
-  const recorded = typeof parsed.header?.cwd === 'string' && parsed.header.cwd.startsWith('/') ? parsed.header.cwd : undefined
+  const recorded =
+    typeof parsed.header?.cwd === 'string' && parsed.header.cwd.startsWith('/') ? parsed.header.cwd : undefined
   const cwd = request.cwd ?? recorded
   const plan = planImport(parsed, {
     cwd,
@@ -382,13 +541,23 @@ export async function runImport(ctx, request) {
  * @param request - `{ messages, title?, cwd?, dryRun? }`.
  * @returns a JSON-ready summary.
  */
-export async function runCompose(ctx, request) {
+export async function runCompose(
+  ctx: HostContext,
+  request: {
+    messages?: Array<{ role?: string; text?: unknown; reasoning?: unknown }>
+    title?: string
+    cwd?: string
+    dryRun?: boolean
+    signal?: AbortSignal
+  },
+): Promise<ImportSummary> {
   const now = Date.now()
   const raw = Array.isArray(request.messages) ? request.messages : []
   const messages = raw
     .map((message) => {
-      const item = message !== null && typeof message === 'object' ? message : {}
-      const role = item.role === 'user' ? 'user' : 'assistant'
+      const item: { role?: string; text?: unknown; reasoning?: unknown } =
+        message !== null && typeof message === 'object' ? message : {}
+      const role: 'user' | 'assistant' = item.role === 'user' ? 'user' : 'assistant'
       return {
         role,
         text: typeof item.text === 'string' ? item.text : '',
@@ -427,11 +596,14 @@ export async function runCompose(ctx, request) {
  * @param ctx - host context.
  * @returns `{ ok, workspaces: [{ id, path }] }`.
  */
-export function listWorkspaces(ctx) {
+export function listWorkspaces(ctx: HostContext): {
+  ok: true
+  workspaces: Array<{ id: string; path: string; title: string }>
+} {
   const registry = ctx.workspaceRegistry ?? ctx.get('workspaceRegistry')
   const all = registry !== undefined && typeof registry.list === 'function' ? registry.list() : []
   const workspaces = (Array.isArray(all) ? all : [])
-    .map((workspace) => {
+    .map((workspace: any) => {
       const path = typeof workspace?.path === 'string' ? workspace.path : ''
       // The sidebar shows a workspace by its title ("Default Project"), not by
       // its directory, so the picker does the same and falls back to the path
@@ -441,6 +613,16 @@ export function listWorkspaces(ctx) {
     })
     .filter((workspace) => workspace.path !== '')
   return { ok: true, workspaces }
+}
+
+/** What one DeepSeek-archive import reports back. */
+export interface DeepseekImportSummary extends ImportSummary {
+  available: number
+  sourceId: string
+  files: number
+  images: number
+  imported: Array<Record<string, unknown>>
+  failed: Array<{ id: string; reason: string }>
 }
 
 /**
@@ -455,7 +637,19 @@ export function listWorkspaces(ctx) {
  * @param entries - the archive's entries.
  * @returns a JSON-ready summary.
  */
-export async function runImportDeepseek(ctx, request, entries) {
+export async function runImportDeepseek(
+  ctx: HostContext,
+  request: {
+    cwd?: string
+    title?: string
+    sessionId?: string
+    limit?: number
+    dryRun?: boolean
+    attach?: boolean
+    signal?: AbortSignal
+  },
+  entries: Map<string, Buffer>,
+): Promise<DeepseekImportSummary> {
   const now = Date.now()
   let parsed
   try {
@@ -475,12 +669,12 @@ export async function runImportDeepseek(ctx, request, entries) {
   // One session per conversation. The default is the newest one, which is what
   // a single-file import means everywhere else in this plugin; `limit` widens
   // it to a batch, newest first.
-  const limit = Number.isInteger(request.limit) && request.limit > 0 ? request.limit : 1
+  const limit = Number.isInteger(request.limit) && Number(request.limit) > 0 ? Number(request.limit) : 1
   const targets = wanted === undefined ? ranked.slice(0, limit) : ranked.filter((row) => row.id === wanted)
 
-  const store = ctx.get('attachments')
-  const imported = []
-  const failed = []
+  const store: any = ctx.get('attachments')
+  const imported: Array<Record<string, unknown>> = []
+  const failed: Array<{ id: string; reason: string }> = []
   for (const target of targets) {
     const file = parsed.sessions.get(target.id)
     if (file === undefined) {
@@ -553,7 +747,7 @@ export async function runImportDeepseek(ctx, request, entries) {
   }
 
   const first = imported[0]
-  const warnings = [...first.warnings]
+  const warnings = [...((first.warnings as string[] | undefined) ?? [])]
   if (ranked.length > imported.length) {
     warnings.push(
       `这个导出有 ${ranked.length} 个会话，导入了最新的 ${imported.length} 个；要换一个用 --session=<id>，要更多用 --limit=N`,
@@ -567,13 +761,13 @@ export async function runImportDeepseek(ctx, request, entries) {
     kind: 'deepseek',
     // The first conversation keeps the flat fields, so a single-session import
     // reads exactly like every other import this plugin does.
-    sessionId: first.sessionId,
-    title: first.title,
-    eventCount: first.eventCount,
+    sessionId: first.sessionId as string,
+    title: first.title as string,
+    eventCount: first.eventCount as number,
     available: ranked.length,
-    sourceId: first.sourceId,
-    files: first.files,
-    images: first.images,
+    sourceId: first.sourceId as string,
+    files: first.files as number,
+    images: first.images as number,
     imported,
     failed,
     warnings,
@@ -591,7 +785,19 @@ export async function runImportDeepseek(ctx, request, entries) {
  * @param request - `{ zip, cwd?, title?, dryRun?, attach?, signal? }`.
  * @returns a JSON-ready summary.
  */
-export async function runImportZip(ctx, request) {
+export async function runImportZip(
+  ctx: HostContext,
+  request: {
+    zip?: Buffer | Uint8Array
+    cwd?: string
+    title?: string
+    sessionId?: string
+    limit?: number
+    dryRun?: boolean
+    attach?: boolean
+    signal?: AbortSignal
+  },
+): Promise<ImportSummary> {
   const zip = Buffer.isBuffer(request.zip) ? request.zip : Buffer.from(request.zip ?? '')
   if (zip.length === 0) throw new ImportError('invalid', '没有收到 ZIP 内容')
   const entries = readZip(zip)
@@ -602,8 +808,8 @@ export async function runImportZip(ctx, request) {
   if (logName === undefined) {
     throw new ImportError('no-log', '这个 ZIP 里没有会话日志：导出时请附带日志（ZIP 的 withLog / --with-log）')
   }
-  const logText = entries.get(logName).toString('utf8')
-  let manifest = []
+  const logText = entries.get(logName)?.toString('utf8') ?? ''
+  let manifest: any[] = []
   const manifestBytes = entries.get('assets.json')
   if (manifestBytes !== undefined) {
     try {
@@ -616,13 +822,14 @@ export async function runImportZip(ctx, request) {
 
   const now = Date.now()
   const parsed = parseLogArtifact(logText)
-  let assetInfo = { idMap: new Map(), imported: 0, skipped: 0 }
+  let assetInfo = { idMap: new Map<string, string>(), imported: 0, skipped: 0 }
   if (request.dryRun !== true && manifest.length > 0) {
     assetInfo = await importZipAssets(ctx, entries, manifest)
     rewriteAttachmentRefs(parsed.events, assetInfo.idMap)
   }
 
-  const recorded = typeof parsed.header?.cwd === 'string' && parsed.header.cwd.startsWith('/') ? parsed.header.cwd : undefined
+  const recorded =
+    typeof parsed.header?.cwd === 'string' && parsed.header.cwd.startsWith('/') ? parsed.header.cwd : undefined
   const cwd = request.cwd ?? recorded
   const plan = planImport(parsed, { cwd, title: request.title ?? parsed.title, now })
   if (request.cwd === undefined && recorded !== undefined) {
@@ -662,14 +869,17 @@ export async function runImportZip(ctx, request) {
  * @param ctx - host context.
  * @returns `{ parent, child }`, each `{ ok, id?, error? }`.
  */
-export async function probeSubagentHeader(ctx) {
-  const sessions = ctx.get('sessions')
+export async function probeSubagentHeader(ctx: HostContext): Promise<{
+  parent: { ok: boolean; id?: string; error?: string }
+  child: { ok: boolean; id?: string; header?: unknown; error?: string }
+}> {
+  const sessions: any = ctx.get('sessions')
   if (sessions === undefined || typeof sessions.create !== 'function') {
     return { parent: { ok: false, error: 'no-sessions' }, child: { ok: false, error: 'no-sessions' } }
   }
   const seed = [{ type: 'turn/start', seq: 0, time: Date.now(), data: { turn: 1 } }]
   const parentId = newSessionId()
-  let parent
+  let parent: any
   try {
     parent = sessions.create(parentId, { seed, meta: { createdAt: Date.now() } })
   } catch (error) {
@@ -703,28 +913,33 @@ export async function probeSubagentHeader(ctx) {
 }
 
 /** Install the plugin. */
-export function apply(ctx, config = {}) {
-  const settings = { ...DEFAULT_CONFIG, ...(config !== null && typeof config === 'object' ? config : {}) }
-  const state = { pending: new Map() }
+export function apply(ctx: HostContext, config: Partial<PluginConfig> = {}): void {
+  const settings: PluginConfig = { ...DEFAULT_CONFIG, ...(config !== null && typeof config === 'object' ? config : {}) }
+  const state: PluginState = { pending: new Map() }
 
   ctx.effect(
     () =>
       ctx.commands.register({
-        name: 'export-md',
-        description: '把当前会话导出成可读文字稿（Markdown / HTML / ZIP）',
+        name: 'export-chat',
+        description: '把当前会话导出成可读文字稿（纯文本 / Markdown / HTML / ZIP）',
         input: { hint: COMMAND_HINT },
-        handler: (invocation) => {
+        handler: (invocation: CommandInvocation): CommandResult => {
           const parsed = parseCommand(invocation)
           if (parsed.errors.length > 0) {
-            return { kind: 'error', text: `导出参数有误：${parsed.errors.join('；')}\n用法：/export-md ${COMMAND_HINT}` }
+            return {
+              kind: 'error',
+              text: `导出参数有误：${parsed.errors.join('；')}\n用法：/export-chat ${COMMAND_HINT}`,
+            }
           }
           const sessionId = sessionIdOfAgent(invocation)
           if (sessionId === undefined) {
             return { kind: 'error', text: '无法确定当前会话，请在会话里重新执行。' }
           }
           putPending(state, sessionId, { options: parsed.options, save: parsed.save })
-          const label = parsed.options.format === 'md' ? 'Markdown' : parsed.options.format === 'html' ? 'HTML' : 'ZIP'
-          return { kind: 'success', text: `正在导出${label}文字稿…` }
+          return {
+            kind: 'success',
+            text: `正在导出文字稿（${FORMAT_LABELS[parsed.options.format] ?? parsed.options.format}）…`,
+          }
         },
       }),
     'dsh-chat-export: command',
@@ -736,10 +951,13 @@ export function apply(ctx, config = {}) {
         name: 'import-session',
         description: '把导出的会话日志（或 Markdown 文字稿）导入成一个新会话',
         input: { hint: IMPORT_HINT },
-        handler: async (invocation) => {
+        handler: async (invocation: CommandInvocation): Promise<CommandResult> => {
           const parsed = parseImportInput(invocation.rawInput ?? '')
           if (parsed.errors.length > 0) {
-            return { kind: 'error', text: `导入参数有误：${parsed.errors.join('；')}\n用法：/import-session ${IMPORT_HINT}` }
+            return {
+              kind: 'error',
+              text: `导入参数有误：${parsed.errors.join('；')}\n用法：/import-session ${IMPORT_HINT}`,
+            }
           }
           if (parsed.path === undefined) {
             return { kind: 'error', text: `用法：/import-session ${IMPORT_HINT}` }
@@ -760,8 +978,11 @@ export function apply(ctx, config = {}) {
               `标题：${result.title}`,
             ]
             if (result.dryRun) lines.push('确认无误后去掉 --dry 再执行一次即可真正导入。')
-            else if (result.attached === false) lines.push('注意：没能挂到任何工作区，新会话不会出现在侧边栏，只能用 session id 打开。')
-            else if (typeof result.workspace === 'string' && result.workspace !== '') lines.push(`已挂到工作区：${result.workspace}`)
+            else if (result.attached === false) {
+              lines.push('注意：没能挂到任何工作区，新会话不会出现在侧边栏，只能用 session id 打开。')
+            } else if (typeof result.workspace === 'string' && result.workspace !== '') {
+              lines.push(`已挂到工作区：${result.workspace}`)
+            }
             if (result.warnings.length > 0) lines.push('', ...result.warnings.map((warning) => `· ${warning}`))
             return { kind: 'success', text: lines.join('\n') }
           } catch (error) {
@@ -778,9 +999,9 @@ export function apply(ctx, config = {}) {
       ctx.commands.register({
         name: 'probe-subagent',
         description: '诊断：宿主是否接受带 parentSession 的种子会话',
-        handler: async () => {
+        handler: async (): Promise<CommandResult> => {
           const result = await probeSubagentHeader(ctx)
-          const line = (label, entry) =>
+          const line = (label: string, entry: { ok: boolean; id?: string; error?: string }): string =>
             `${label}: ${entry.ok ? `ok (${entry.id})` : `FAILED — ${entry.error}`}`
           return {
             kind: result.child.ok ? 'success' : 'error',
@@ -791,7 +1012,6 @@ export function apply(ctx, config = {}) {
     'dsh-chat-export: probe command',
   )
 
-
   const connection = ctx.get('connection')
   if (connection === undefined || connection.fetch === undefined || typeof connection.fetch.register !== 'function') {
     throw new Error('dsh-chat-export: the connection service is required to serve the export routes')
@@ -801,14 +1021,14 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.export`,
     methods: ['POST', 'GET', 'HEAD'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const url = new URL(request.url)
         const resolved = resolveRequest(state, url.searchParams)
-        const { artifact, log } = await buildArtifact(ctx, state, resolved, request.signal)
+        const { artifact, log } = await buildArtifact(ctx, resolved, request.signal)
 
         if (resolved.save !== null) {
-          const saved = await saveArtifact(ctx, exportServices(ctx), resolved, artifact, log, settings, request.signal)
+          const saved = await saveArtifact(exportServices(ctx), resolved, artifact, log, settings, request.signal)
           return json(saved)
         }
 
@@ -818,7 +1038,7 @@ export function apply(ctx, config = {}) {
           'content-length': String(artifact.buffer.length),
         }
         if (request.method === 'HEAD') return new Response(null, { headers })
-        return new Response(artifact.buffer, { headers })
+        return new Response(new Uint8Array(artifact.buffer), { headers })
       } catch (error) {
         return errorResponse(error)
       }
@@ -829,7 +1049,7 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.pending`,
     methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const url = new URL(request.url)
         const sessionId = requireSessionId(url.searchParams.get('sessionId'))
@@ -854,17 +1074,19 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.save`,
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const body = await readJsonBody(request)
         const sessionId = requireSessionId(body.sessionId)
         const parsed = optionsFromQuery(searchParamsOf(body.options))
         if (parsed.errors.length > 0) throw new ExportError(400, 'invalid', parsed.errors.join('; '))
         const save = typeof body.directory === 'string' && body.directory !== '' ? body.directory : ''
-        const resolved = { sessionId, options: parsed.options, save }
+        const resolved: ResolvedRequest = { sessionId, options: parsed.options, save }
         const services = exportServices(ctx)
         const log = await readSessionLog(services, sessionId, request.signal)
-        if (log === undefined) throw new ExportError(404, 'session-not-found', 'no stored log was found for this session')
+        if (log === undefined) {
+          throw new ExportError(404, 'session-not-found', 'no stored log was found for this session')
+        }
         const title = await readSessionTitle(services, sessionId, log.events, request.signal)
         const artifact = await produceExport({
           header: log.header,
@@ -874,7 +1096,7 @@ export function apply(ctx, config = {}) {
           loadImage: (ref) => readImageBytes(services, ref, request.signal),
           loadFile: (ref) => readFileBytes(services, ref, request.signal),
         })
-        const saved = await saveArtifact(ctx, services, resolved, artifact, log, settings, request.signal)
+        const saved = await saveArtifact(services, resolved, artifact, log, settings, request.signal)
         return json(saved)
       } catch (error) {
         return errorResponse(error)
@@ -886,12 +1108,12 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.preview`,
     methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const url = new URL(request.url)
         const resolved = resolveRequest(state, url.searchParams)
         resolved.options = { ...resolved.options, format: 'md', images: 'none' }
-        const { artifact } = await buildArtifact(ctx, state, resolved, request.signal)
+        const { artifact } = await buildArtifact(ctx, resolved, request.signal)
         const limit = Math.max(200, Number(settings.previewChars) || DEFAULT_PREVIEW_CHARS)
         const full = artifact.buffer.toString('utf8')
         const truncated = full.length > limit
@@ -913,7 +1135,7 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.import`,
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const body = await readJsonBody(request)
         const path = typeof body.path === 'string' && body.path !== '' ? body.path : undefined
@@ -921,7 +1143,7 @@ export function apply(ctx, config = {}) {
         if (text === undefined && path === undefined) {
           throw new ImportError('invalid', '请求体需要 text（文件内容）或 path（文件路径）之一')
         }
-        if (text === undefined) text = await readImportFile(ctx, path, request.signal)
+        if (text === undefined && path !== undefined) text = await readImportFile(ctx, path, request.signal)
         const result = await runImport(ctx, {
           text,
           path,
@@ -943,7 +1165,7 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.compose`,
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const body = await readJsonBody(request)
         const result = await runCompose(ctx, {
@@ -963,7 +1185,7 @@ export function apply(ctx, config = {}) {
   connection.fetch.register({
     path: `${API_PREFIX}.workspaces`,
     methods: ['GET'],
-    fetch: async () => {
+    fetch: async (): Promise<Response> => {
       try {
         return json(listWorkspaces(ctx))
       } catch (error) {
@@ -976,7 +1198,7 @@ export function apply(ctx, config = {}) {
     path: `${API_PREFIX}.import-zip`,
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: async (request) => {
+    fetch: async (request: Request): Promise<Response> => {
       try {
         const body = await readJsonBody(request)
         const zip = typeof body.zip === 'string' ? Buffer.from(body.zip, 'base64') : Buffer.alloc(0)
@@ -1003,15 +1225,19 @@ export function apply(ctx, config = {}) {
 }
 
 /** Turn a thrown value into a response without leaking a stack to the browser. */
-function errorResponse(error) {
+function errorResponse(error: unknown): Response {
   if (error instanceof ExportError) return fail(error.status, error.code, error.message)
-  if (error instanceof ImportError) return fail(error.status ?? 400, error.code, error.message)
+  if (error instanceof ImportError) return fail(error.status, error.code, error.message)
   const message = error instanceof Error ? error.message : String(error)
+  // A sandbox refusal is a policy answer, not a plugin crash: the caller asked
+  // for a path the session's own mode does not cover, and the message says which
+  // mode applied and what to do instead.
+  if (error instanceof Error && error.name === 'ExportSandboxDenied') return fail(403, 'sandbox-denied', message)
   return fail(500, 'internal', message)
 }
 
 /** Build query parameters from an options object sent by the browser. */
-function searchParamsOf(options) {
+function searchParamsOf(options: unknown): URLSearchParams {
   const params = new URLSearchParams()
   if (options === null || typeof options !== 'object') return params
   for (const [key, value] of Object.entries(options)) params.set(key, String(value))
@@ -1025,7 +1251,7 @@ function searchParamsOf(options) {
  * export. Both spellings are accepted because the store and the persistence
  * directories disagree about the `session-` prefix.
  */
-function sessionIdOfAgent(invocation) {
+function sessionIdOfAgent(invocation: CommandInvocation | undefined): string | undefined {
   const agent = invocation?.agent
   const candidates = [agent?.session?.id, agent?.sessionId, agent?.id]
   for (const candidate of candidates) {

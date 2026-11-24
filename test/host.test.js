@@ -106,7 +106,7 @@ describe('apply', () => {
   it('registers the export and import commands and eight routes', () => {
     const { ctx, routes, commands } = stubContext()
     apply(ctx)
-    expect(commands.map((command) => command.name)).toEqual(['export-md', 'import-session', 'probe-subagent'])
+    expect(commands.map((command) => command.name)).toEqual(['export-chat', 'import-session', 'probe-subagent'])
     expect([...routes.keys()].sort()).toEqual([
       `${API_PREFIX}.compose`,
       `${API_PREFIX}.export`,
@@ -125,7 +125,7 @@ describe('apply', () => {
   })
 })
 
-describe('the /export-md command', () => {
+describe('the /export-chat command', () => {
   it('rejects a bad line with usage text and stores nothing', () => {
     const { ctx } = stubContext()
     apply(ctx)
@@ -195,9 +195,11 @@ describe('the .export route', () => {
     resetClock()
     const { ctx, routes } = stubContext()
     apply(ctx)
+    // No format in the query, so this is the default: plain text.
     const response = await call(routes.get(`${API_PREFIX}.export`), `/x?sessionId=${sessionId}`, { method: 'HEAD' })
     expect(response.status).toBe(200)
-    expect(response.headers.get('content-type')).toMatch(/^text\/markdown/)
+    expect(response.headers.get('content-type')).toMatch(/^text\/plain/)
+    expect(response.headers.get('content-disposition')).toMatch(/\.txt$/)
     expect(await response.text()).toBe('')
   })
 
@@ -212,6 +214,60 @@ describe('the .export route', () => {
     expect(body).not.toContain('###')
     expect(body).not.toContain('<details>')
     expect(body).toContain('用户')
+  })
+
+  it('honours every content switch the dialog sends', async () => {
+    // One request per switch, over the real route, with Markdown so the visible
+    // markers are easy to assert on. These are the switches the dialog renders;
+    // user input, model output, and subagents used to be dropped on the floor
+    // between the form and the transcript, so they are all covered here.
+    const bodyFor = async (query) => {
+      resetClock()
+      const { ctx, routes } = stubContext()
+      apply(ctx)
+      const response = await call(routes.get(`${API_PREFIX}.export`), `/x?sessionId=${sessionId}&format=md&${query}`)
+      expect(response.status).toBe(200)
+      return response.text()
+    }
+
+    const base = await bodyFor('')
+    expect(base).toContain('帮我改一下这个函数')
+    expect(base).toContain('改好了。')
+    expect(base).toContain('先看看代码。')
+    // Tool calls are off by default, which is why the base body has none.
+    expect(base).not.toContain('read_file')
+    expect(base).toContain('You are a coding agent.')
+
+    // 用户输入
+    const noUser = await bodyFor('userInput=0')
+    expect(noUser).not.toContain('帮我改一下这个函数')
+    expect(noUser).toContain('改好了。')
+
+    // 模型输出
+    const noModel = await bodyFor('modelOutput=0')
+    expect(noModel).toContain('帮我改一下这个函数')
+    expect(noModel).not.toContain('改好了。')
+
+    // 思维链
+    expect(await bodyFor('thinking=0')).not.toContain('先看看代码。')
+
+    // 工具调用与结果
+    const noTools = await bodyFor('tools=1')
+    expect(noTools).toContain('read_file')
+    expect(await bodyFor('tools=0')).not.toContain('read_file')
+
+    // 系统提示词
+    expect(await bodyFor('system=0')).not.toContain('You are a coding agent.')
+
+    // 注入内容
+    const injected = await bodyFor('injected=1')
+    expect(injected).toContain('system-reminder')
+    expect(await bodyFor('injected=0')).not.toContain('system-reminder')
+
+    // 时间戳与用量
+    const meta = await bodyFor('timestamps=1&usage=1')
+    expect(meta).toContain('| 用量 |')
+    expect(base).not.toContain('| 用量 |')
   })
 
   it('saves a plain-text artifact into a directory', async () => {
@@ -354,6 +410,178 @@ describe('the .export route', () => {
 describe('the .save route', () => {
   const sessionId = 'session-11111111-2222-3333-4444-555555555555'
 
+  it.each(['X:\\', 'X:/', '\\\\server\\share\\'])('preserves absolute Windows save directory %s', async (directory) => {
+    resetClock()
+    const written = []
+    const { ctx, routes } = stubContext({ services: { fs: {
+      async resolve(path) { return { targetKey: path, displayPath: path } },
+      async stat() { return undefined },
+      async writeText(target) {
+        written.push(target.displayPath)
+        return { operation: 'create', version: 'v1' }
+      },
+    } } })
+    apply(ctx)
+    const response = await call(routes.get(`${API_PREFIX}.save`), '/x', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, directory, options: { format: 'txt' } }),
+    })
+    expect(response.status).toBe(200)
+    const expectedRoot = directory.replaceAll('/', '\\')
+    expect(written[0].startsWith(expectedRoot)).toBe(true)
+    expect(written[0].slice(expectedRoot.length)).toMatch(/^dsh-chat-.*\.txt$/u)
+    expect((await response.json()).path).toBe(written[0])
+  })
+
+  it.each(['danger-full-access', 'workspace-write'])('passes the live session standing policy (%s) to the writer', async (mode) => {
+    const session = { id: sessionId }
+    const policy = { mode, workspaceRoot: '/tmp/example' }
+    const requests = []
+    const policies = []
+    const { ctx, routes } = stubContext({ services: {
+      sessions: { get: (id) => id === sessionId ? session : undefined },
+      sandboxPolicy: { resolve(request) { requests.push(request); return policy } },
+      fs: {
+        async resolve(path) { return { targetKey: path, displayPath: path } },
+        async stat() { return undefined },
+        async writeText(_target, _content, _intent, _signal, actualPolicy) {
+          policies.push(actualPolicy)
+          return { operation: 'create' }
+        },
+      },
+    } })
+    apply(ctx)
+    const response = await call(routes.get(`${API_PREFIX}.save`), '/x', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, directory: 'X:\\', options: { format: 'txt' } }),
+    })
+    expect(response.status).toBe(200)
+    expect(requests).toEqual([{ session }])
+    expect(policies[0]).toBe(policy)
+  })
+
+  it('folds the mode the session itself recorded into the policy', async () => {
+    // The projection an agentless route consults can be empty, which would
+    // silently demote a fully-permissioned session to the deployment default.
+    const requests = []
+    const { ctx, routes } = stubContext({ services: {
+      sessionPersistence: {
+        async open() {
+          const { header: sessionHeader, events } = sampleSession()
+          return {
+            header: sessionHeader,
+            async read() {
+              return { events: [...events, { type: 'sandbox/mode', seq: 99, data: { mode: 'danger-full-access' } }] }
+            },
+            async close() {},
+          }
+        },
+      },
+      sessions: { get: () => undefined },
+      sandboxPolicy: { resolve(request) { requests.push(request); return { mode: 'danger-full-access' } } },
+    } })
+    apply(ctx)
+    const response = await call(routes.get(`${API_PREFIX}.save`), '/x', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, directory: 'X:\\', options: { format: 'txt' } }),
+    })
+    expect(response.status).toBe(200)
+    expect(requests).toEqual([{ mode: 'danger-full-access' }])
+  })
+
+  it('reports which mode denied the write instead of echoing the raw refusal', async () => {
+    const { ctx, routes } = stubContext({ services: {
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: '/home/me/project' }) },
+      fs: {
+        async resolve(path) { return { targetKey: path, displayPath: path } },
+        async stat() { return undefined },
+        async writeText() {
+          throw new Error('cannot write "X:\\dsh-chat-x.txt": file access denied under workspace-write mode')
+        },
+      },
+    } })
+    apply(ctx)
+    const response = await call(routes.get(`${API_PREFIX}.save`), '/x', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, directory: 'X:\\', options: { format: 'txt' } }),
+    })
+    expect(response.status).toBe(403)
+    const body = await response.json()
+    expect(body.code).toBe('sandbox-denied')
+    expect(body.error).toContain('workspace-write')
+    // It must say what the person choosing the directory can do next.
+    expect(body.error).toContain('dsh-chat-exports/')
+  })
+
+  it('saves outside the workspace when the session recorded full access', async () => {
+    // Mirrors dsh-fs-sandbox: a write is fenced by the policy the caller carries,
+    // and an omitted policy falls back to the deployment default (workspace-write).
+    const written = []
+    const sandboxFs = (workspaceRoot) => ({
+      async resolve(path) { return { targetKey: path, displayPath: path } },
+      async stat() { return undefined },
+      async writeText(target, _content, _intent, _signal, policy) {
+        const mode = policy?.mode ?? 'workspace-write'
+        const root = policy?.workspaceRoot ?? workspaceRoot
+        if (mode === 'read-only') {
+          throw new Error(`cannot write "${target.displayPath}": file access denied under read-only mode`)
+        }
+        if (mode !== 'danger-full-access' && !target.displayPath.startsWith(root)) {
+          throw new Error(`cannot write "${target.displayPath}": file access denied under workspace-write mode`)
+        }
+        written.push(target.displayPath)
+        return { operation: 'create' }
+      },
+    })
+
+    const withLog = (mode) => ({
+      sessionPersistence: {
+        async open() {
+          const { header: sessionHeader, events } = sampleSession()
+          return {
+            header: sessionHeader,
+            async read() {
+              return mode === undefined
+                ? { events }
+                : { events: [...events, { type: 'sandbox/mode', seq: 99, data: { mode } }] }
+            },
+            async close() {},
+          }
+        },
+      },
+    })
+
+    const save = async (mode) => {
+      written.length = 0
+      const { ctx, routes } = stubContext({ services: {
+        ...withLog(mode),
+        sessions: { get: () => undefined },
+        sandboxPolicy: {
+          resolve(request) {
+            // The deployment default, exactly as the policy service reports it.
+            return { mode: request.mode ?? 'workspace-write', workspaceRoot: '/home/me/project' }
+          },
+        },
+        fs: sandboxFs('/home/me/project'),
+      } })
+      apply(ctx)
+      return call(routes.get(`${API_PREFIX}.save`), '/x', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId, directory: 'X:\\', options: { format: 'txt' } }),
+      })
+    }
+
+    // A log with no mode event keeps the deployment default: X:\ stays refused.
+    expect((await save(undefined)).status).toBe(403)
+    expect(written).toHaveLength(0)
+
+    // The same session after the user switched it to full access saves there.
+    const allowed = await save('danger-full-access')
+    expect(allowed.status).toBe(200)
+    expect(written).toHaveLength(1)
+    expect(written[0].startsWith('X:\\dsh-chat-')).toBe(true)
+  })
+
   it('writes a Markdown file and reports the path', async () => {
     resetClock()
     const written = []
@@ -469,6 +697,26 @@ describe('the .preview route', () => {
     const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}`)
     expect(response.headers.get('x-dsh-chat-export-truncated')).toBe('1')
     expect(await response.text()).toContain('预览已截断')
+  })
+
+  it('renders with the same switches as the export', async () => {
+    // The preview is what the dialog shows before you commit, so a switch that
+    // only reached the export would make the preview describe a different file.
+    const previewFor = async (query) => {
+      resetClock()
+      const { ctx, routes } = stubContext()
+      apply(ctx)
+      const response = await call(routes.get(`${API_PREFIX}.preview`), `/x?sessionId=${sessionId}${query}`)
+      expect(response.status).toBe(200)
+      return response.text()
+    }
+
+    expect(await previewFor('')).toContain('帮我改一下这个函数')
+    expect(await previewFor('&userInput=0')).not.toContain('帮我改一下这个函数')
+    expect(await previewFor('&modelOutput=0')).not.toContain('改好了。')
+    expect(await previewFor('&thinking=0')).not.toContain('先看看代码。')
+    expect(await previewFor('&system=0')).not.toContain('You are a coding agent.')
+    expect(await previewFor('&system=1')).toContain('You are a coding agent.')
   })
 })
 

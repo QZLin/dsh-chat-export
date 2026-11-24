@@ -1,9 +1,17 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { zstdCompressSync, constants } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { dshHome, newestGeneration, readArtifactDirectly } from '../src/sources.js'
+import { dshHome, newestGeneration, readArtifactDirectly, sessionSandboxMode, writeTextFile } from '../src/sources.js'
+
+/**
+ * `resolve` is what `dshHome` does to an explicit path, and on Windows that
+ * turns `/tmp/custom-dsh` into `C:\tmp\custom-dsh`. Comparing against the same
+ * call keeps these assertions about the resolution rule rather than the host's
+ * path flavour.
+ */
+const POSIX_TMP = resolve('/tmp/custom-dsh')
 
 /** One checksummed Zstandard frame, the way persistence writes them. */
 function frame(line) {
@@ -75,6 +83,105 @@ describe('readArtifactDirectly', () => {
   })
 })
 
+describe('sessionSandboxMode', () => {
+  it('returns the last recorded mode, as the policy projection folds it', () => {
+    const events = [
+      { type: 'sandbox/mode', data: { mode: 'danger-full-access' } },
+      { type: 'turn/start', data: {} },
+      { type: 'sandbox/mode', data: { mode: 'workspace-write' } },
+    ]
+    expect(sessionSandboxMode(events)).toBe('workspace-write')
+  })
+
+  it('returns undefined when the session never switched', () => {
+    expect(sessionSandboxMode([{ type: 'turn/start', data: {} }])).toBeUndefined()
+    expect(sessionSandboxMode([])).toBeUndefined()
+  })
+
+  it('ignores a mode string outside the vocabulary', () => {
+    // A corrupt log must not become an arbitrary mode handed to the writer.
+    expect(sessionSandboxMode([{ type: 'sandbox/mode', data: { mode: 'yolo' } }])).toBeUndefined()
+    expect(sessionSandboxMode([{ type: 'sandbox/mode', data: { mode: 7 } }])).toBeUndefined()
+  })
+})
+
+describe('writeTextFile', () => {
+  const fs = () => ({
+    async resolve(path) {
+      return { targetKey: path, displayPath: path }
+    },
+    async stat() {
+      return undefined
+    },
+    async writeText() {
+      return { operation: 'create' }
+    },
+  })
+
+  it('carries the session and its recorded mode into the policy request', async () => {
+    const requests = []
+    const session = { id: 'abc' }
+    const services = {
+      fs: fs(),
+      sessions: { get: (id) => (id === 'abc' || id === 'session-abc' ? session : undefined) },
+      sandboxPolicy: {
+        resolve(request) {
+          requests.push(request)
+          return { mode: request.mode }
+        },
+      },
+    }
+    await writeTextFile(services, '/tmp/out/x.txt', 'body', undefined, { sessionId: 'abc', mode: 'danger-full-access' })
+    expect(requests).toEqual([{ session, mode: 'danger-full-access' }])
+  })
+
+  it('omits a session it cannot find rather than inventing one', async () => {
+    const requests = []
+    const services = {
+      fs: fs(),
+      sessions: { get: () => undefined },
+      sandboxPolicy: {
+        resolve(request) {
+          requests.push(request)
+          return undefined
+        },
+      },
+    }
+    await writeTextFile(services, '/tmp/out/x.txt', 'body')
+    expect(requests).toEqual([{}])
+  })
+
+  it('turns a sandbox refusal into an explanation that names the mode', async () => {
+    const services = {
+      fs: {
+        ...fs(),
+        async writeText() {
+          throw new Error('cannot write "X:\\x.txt": file access denied under workspace-write mode')
+        },
+      },
+    }
+    const failure = await writeTextFile(services, 'X:\\x.txt', 'body').catch((error) => error)
+    expect(failure.name).toBe('ExportSandboxDenied')
+    expect(failure.message).toContain('workspace-write')
+    // The cause stays attached so nothing is lost.
+    expect(failure.cause).toBeInstanceOf(Error)
+  })
+
+  it('passes a non-sandbox failure through unchanged', async () => {
+    const services = {
+      fs: {
+        ...fs(),
+        async writeText() {
+          throw new Error('disk on fire')
+        },
+      },
+    }
+    const failure = await writeTextFile(services, '/tmp/x.txt', 'body').catch((error) => error)
+    expect(failure.message).toBe('disk on fire')
+    expect(failure.name).toBe('Error')
+  })
+})
+
 describe('dshHome', () => {
   const home = join(homedir(), '.dsh')
 
@@ -85,7 +192,7 @@ describe('dshHome', () => {
   })
 
   it('honours an explicit home', () => {
-    expect(dshHome({ DSH_HOME: '/tmp/custom-dsh' })).toBe('/tmp/custom-dsh')
+    expect(dshHome({ DSH_HOME: '/tmp/custom-dsh' })).toBe(POSIX_TMP)
   })
 
   it('expands a tilde prefix', () => {
@@ -94,7 +201,7 @@ describe('dshHome', () => {
   })
 
   it('makes sessions a child of the resolved home', () => {
-    expect(join(dshHome({ DSH_HOME: '/tmp/custom-dsh' }), 'sessions')).toBe('/tmp/custom-dsh/sessions')
+    expect(join(dshHome({ DSH_HOME: '/tmp/custom-dsh' }), 'sessions')).toBe(join(POSIX_TMP, 'sessions'))
   })
 
   it('reads the real environment when none is injected', () => {

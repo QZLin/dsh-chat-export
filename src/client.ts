@@ -1,7 +1,7 @@
 // dsh-chat-export - browser half.
 //
 // One entry point: a share icon in the Session header that opens a dialog with
-// two tabs — export (the default) and import. The `/export-md` command drives
+// two tabs — export (the default) and import. The `/export-chat` command drives
 // the export tab, so a typed line and the button can never disagree about what
 // will be produced.
 //
@@ -9,20 +9,170 @@
 // registers a factory with `window.__ModuleLoader__` and returns `apply`.
 // Everything it needs is required by name, which is what makes the browser half
 // hot-swappable without a build step.
-window.__ModuleLoader__.load({
+
+/** What a client bundle hands the loader. */
+interface ModuleLoaderDefinition {
+  id: string
+  factory: (require: (specifier: string) => any) => any
+}
+
+/**
+ * The loader global.
+ *
+ * Read through a cast rather than an ambient `interface Window` merge: this file
+ * is a classic script on purpose (no imports, so the harness can hot-swap it),
+ * and a local type keeps that constraint visible.
+ */
+const MODULE_LOADER = (
+  window as unknown as { __ModuleLoader__: { load(definition: ModuleLoaderDefinition): void } }
+).__ModuleLoader__
+
+const BUNDLE: ModuleLoaderDefinition = {
   id: 'dsh-chat-export',
   factory: (require) => {
-    var module = { exports: {} }
+    var module = { exports: {} as Record<string, any> }
     var exports = module.exports
     Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
 
-    const react = require('react')
     const jsxRuntime = require('react/jsx-runtime')
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
     const clientStore = require('@deepseek-ai/dsh-client-store')
     const { jsx, jsxs, Fragment } = jsxRuntime
 
+    // --- types ----------------------------------------------------------------
+
+    /** The host's translator: `t('field.format')` → a localized string. */
+    type Translate = (key: string) => string
+    /** `fetch`, injectable so the controller can be tested without a network. */
+    type Fetcher = (input: any, init?: any) => Promise<Response>
+    /** Hands a Blob to the browser's download manager. */
+    type Saver = (blob: Blob, filename: string) => void
+
+    /**
+     * The export options the dialog owns.
+     *
+     * Deliberately mirrors `ExportOptions` in src/options.ts key for key: the
+     * two halves of the plugin cannot share a module, so a test compares them.
+     */
+    interface FormState {
+      format: string
+      userInput: boolean
+      modelOutput: boolean
+      thinking: boolean
+      tools: boolean
+      system: boolean
+      injected: boolean
+      timestamps: boolean
+      usage: boolean
+      subagents: boolean
+      scope: string
+      images: string
+      toolResultLimit: number
+      withLog: boolean
+    }
+
+    /** One message box in the composer. */
+    interface ComposeMessage {
+      role: 'user' | 'assistant'
+      text: string
+      reasoning: string
+    }
+
+    /** One workspace the picker offers. */
+    interface Workspace {
+      id?: string
+      path: string
+      title?: string
+    }
+
+    /** The toast shown after an export, import, or creation. */
+    interface Notice {
+      kind: string
+      name?: string
+      path?: string
+      title?: string
+      count?: number
+    }
+
+    /** The dry-run summary of an import. */
+    interface ImportPreview {
+      kind?: string
+      title?: string
+      eventCount?: number
+      warnings?: string[]
+      [key: string]: any
+    }
+
+    /** Everything the dialog remembers for one session. */
+    interface DialogEntry {
+      open: boolean
+      busy: boolean
+      error: string | null
+      notice: Notice | null
+      form: FormState
+      mode: 'download' | 'save'
+      directory: string
+      preview: string | null
+      previewLoading: boolean
+      /** The preview was rendered with switches that have since changed. */
+      previewStale: boolean
+      tab: string
+      impName: string
+      impText: string
+      impZip: string
+      impKind: string
+      impTitle: string
+      impCwd: string
+      impPreview: ImportPreview | null
+      impBusy: boolean
+      impError: string | null
+      impDragging: boolean
+      impSize: number
+      compTitle: string
+      compCwd: string
+      compCustomCwd: string
+      compMessages: ComposeMessage[]
+      compBusy: boolean
+      compError: string | null
+      compResult: any
+      workspaces: Workspace[]
+      workspacesLoaded: boolean
+    }
+
+    /** A partial update to one entry. */
+    type EntryPatch = Partial<DialogEntry>
+
+    /** A width/height pair. */
+    interface Box {
+      width: number
+      height: number
+    }
+
+    /** The viewport-bounded range one drag has to respect. */
+    interface DialogLimits {
+      minWidth: number
+      minHeight: number
+      maxWidth: number
+      maxHeight: number
+    }
+
+    /** Props every tab body and footer receives. */
+    interface PaneProps {
+      sessionId: string
+      entry: DialogEntry
+      controller: any
+      t: Translate
+    }
+
     const NS = 'dsh-chat-export'
+    /**
+     * The version shown in the dialog title.
+     *
+     * It exists so a person can tell a fresh install from a stale one at a
+     * glance. Keep it equal to package.json: a test compares the built bundle
+     * against the manifest, because a remembered version is worse than none.
+     */
+    const VERSION = '0.4.1'
     const API = '/api/dsh-chat-export'
     const HEADER_SLOT = 'conversation.session.header.utilities'
     /** Sentinel value in the workspace picker: type the path by hand instead. */
@@ -33,8 +183,8 @@ window.__ModuleLoader__.load({
     const zh = {
       'action.label': '导出或导入会话',
       'action.title': '导出文字稿，或导入一个会话',
-      'dialog.title': '导出会话文字稿',
-      'dialog.description': '把当前会话导出成可读的 Markdown、HTML、纯文本或打包文件。导出只读会话日志，不修改任何内容。',
+      'dialog.title': `导出会话文字稿 · ${NS} v${VERSION}`,
+      'dialog.description': '把当前会话导出成可读的纯文本、Markdown、HTML 或打包文件。导出只读会话日志，不修改任何内容。',
       'field.format': '格式',
       'format.md': 'Markdown',
       'format.html': 'HTML',
@@ -73,6 +223,8 @@ window.__ModuleLoader__.load({
       'field.preview': '预览',
       'preview.show': '预览开头',
       'preview.hide': '收起预览',
+      'preview.refresh': '刷新预览',
+      'preview.stale': '开关已改动，这份预览是旧的',
       'preview.loading': '正在生成预览…',
       'preview.empty': '（会话为空，没有可预览的内容）',
       'action.cancel': '取消',
@@ -144,8 +296,8 @@ window.__ModuleLoader__.load({
     const en = {
       'action.label': 'Export or import a session',
       'action.title': 'Export a transcript, or import a session',
-      'dialog.title': 'Export session transcript',
-      'dialog.description': 'Export this session as a readable Markdown file, a self-contained HTML page, plain text, or a bundle. Export only reads the session log.',
+      'dialog.title': `Export session transcript · ${NS} v${VERSION}`,
+      'dialog.description': 'Export this session as readable plain text, a Markdown file, a self-contained HTML page, or a bundle. Export only reads the session log.',
       'field.format': 'Format',
       'format.md': 'Markdown',
       'format.html': 'HTML',
@@ -184,6 +336,8 @@ window.__ModuleLoader__.load({
       'field.preview': 'Preview',
       'preview.show': 'Preview the beginning',
       'preview.hide': 'Hide the preview',
+      'preview.refresh': 'Refresh preview',
+      'preview.stale': 'Switches changed — this preview is out of date',
       'preview.loading': 'Building the preview...',
       'preview.empty': '(This session has nothing to preview.)',
       'action.cancel': 'Cancel',
@@ -266,7 +420,7 @@ window.__ModuleLoader__.load({
      * immediately obvious the moment you hover the wrong corner, so the mapping
      * lives in one table that a test can check.
      */
-    const HANDLE_CURSORS = {
+    const HANDLE_CURSORS: Record<string, string> = {
       n: 'ns-resize',
       s: 'ns-resize',
       e: 'ew-resize',
@@ -303,6 +457,10 @@ window.__ModuleLoader__.load({
       '.dshce-field::placeholder{color:var(--dsw-alias-label-tertiary,#8a8f98)}',
       '.dshce-field:focus{outline:none;border-color:var(--dsw-alias-state-primary,#4d6bfe);box-shadow:0 0 0 3px rgba(77,107,254,.15)}',
       '.dshce-preview{margin-top:10px;max-height:260px;overflow:auto;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));border-radius:8px;background:var(--dsw-alias-bg-secondary,rgba(127,127,127,.06));padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-secondary,#5c6068)}',
+      '.dshce-preview-head{display:flex;align-items:center;gap:8px;margin-top:10px}',
+      '.dshce-preview-head+.dshce-preview{margin-top:6px}',
+      '.dshce-preview-title{font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary,inherit)}',
+      '.dshce-preview-stale{font-size:12px;color:var(--dsw-alias-state-warning-primary,#b7791f)}',
       '.dshce-error{margin:12px 0 0;font-size:13px;line-height:20px;color:var(--dsw-alias-state-error-primary,#d54941)}',
       '.dshce-toast{position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:60;padding:8px 16px;border-radius:10px;background:var(--dsw-alias-bg-elevated,#222);color:var(--dsw-alias-label-primary,#fff);font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.24)}',
       '.dshce-tabs{display:flex;gap:8px;margin:0 0 18px;padding-bottom:12px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2))}',
@@ -348,6 +506,10 @@ window.__ModuleLoader__.load({
       // dialog element, so this is ours to size. Eight handles make it behave
       // like a window instead of a fixed sheet.
       '.dshce-modal{position:relative;width:min(760px,94vw);max-width:94vw;max-height:88vh}',
+      '.dshce-export-scroll{min-height:0;max-height: min(48vh,360px);overflow:auto;overscroll-behavior:contain}',
+      '.dshce-modal:has(.dshce-export-scroll){display:flex;flex-direction:column;overflow:hidden}',
+      '.dshce-modal:has(.dshce-export-scroll)>*{min-height:0}',
+      '.dshce-modal:has(.dshce-export-scroll)>:last-child{flex-shrink:0}',
       '.dshce-rz-layer{display:contents}',
       // Handles sit just inside the edge: the dialog clips its own overflow, so
       // anything positioned outside the box would be cut off.
@@ -392,9 +554,10 @@ window.__ModuleLoader__.load({
      * another. The two bundles cannot import each other, so a test compares them
      * instead of trusting the comment.
      */
-    function defaultForm() {
+    function defaultForm(): FormState {
       return {
-        format: 'md',
+        // Plain text is the host default too: a bare export opens anywhere.
+        format: 'txt',
         userInput: true,
         modelOutput: true,
         thinking: true,
@@ -409,7 +572,7 @@ window.__ModuleLoader__.load({
         images: 'auto',
         toolResultLimit: 4000,
         // Mirrors the host default so the two halves cannot drift. The dialog
-        // itself does not offer the sidecar; `/export-md zip --with-log` does.
+        // itself does not offer the sidecar; `/export-chat zip --with-log` does.
         withLog: false,
       }
     }
@@ -424,7 +587,7 @@ window.__ModuleLoader__.load({
     const FORM_KEY = 'dsh-chat-export.form.v1'
 
     /** The remembered payload, or null when there is none. */
-    function loadSaved() {
+    function loadSaved(): any {
       if (typeof window === 'undefined' || window.localStorage === undefined) return null
       try {
         const raw = window.localStorage.getItem(FORM_KEY)
@@ -444,26 +607,26 @@ window.__ModuleLoader__.load({
      * by an older version cannot reintroduce a field that no longer exists, and
      * a type that changed shape is ignored rather than trusted.
      */
-    function loadSavedForm() {
+    function loadSavedForm(): FormState {
       const base = defaultForm()
       const saved = loadSaved()
       if (saved === null || saved.form === null || typeof saved.form !== 'object') return base
-      for (const key of Object.keys(base)) {
+      for (const key of Object.keys(base) as Array<keyof FormState>) {
         const value = saved.form[key]
         if (value === undefined || typeof value !== typeof base[key]) continue
-        base[key] = value
+        ;(base as any)[key] = value
       }
       return base
     }
 
     /** The remembered output mode. */
-    function loadSavedMode() {
+    function loadSavedMode(): 'download' | 'save' {
       const saved = loadSaved()
       return saved !== null && saved.mode === 'save' ? 'save' : 'download'
     }
 
     /** Persist the form and mode for the next open. */
-    function saveForm(form, mode) {
+    function saveForm(form: FormState, mode: string): void {
       if (typeof window === 'undefined' || window.localStorage === undefined) return
       try {
         window.localStorage.setItem(FORM_KEY, JSON.stringify({ form, mode }))
@@ -473,7 +636,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Per-session dialog state. */
-    function defaultEntry() {
+    function defaultEntry(): DialogEntry {
       return {
         open: false,
         busy: false,
@@ -484,6 +647,7 @@ window.__ModuleLoader__.load({
         directory: '',
         preview: null,
         previewLoading: false,
+        previewStale: false,
         // Import tab state. Kept beside the export state so one dialog can
         // switch between the two without losing what the other tab held.
         tab: 'export',
@@ -512,7 +676,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One empty message box for the composer. */
-    function blankMessage(role) {
+    function blankMessage(role: string): ComposeMessage {
       return { role: role === 'assistant' ? 'assistant' : 'user', text: '', reasoning: '' }
     }
 
@@ -525,7 +689,17 @@ window.__ModuleLoader__.load({
      * element with `width:100%` is the whole control, and the plugin stops
      * depending on a Harness client package whose layout can change.
      */
-    function TextField({ value, placeholder, onChange, className }) {
+    function TextField({
+      value,
+      placeholder,
+      onChange,
+      className,
+    }: {
+      value?: string
+      placeholder?: string
+      onChange?: (event: any) => void
+      className?: string
+    }) {
       return jsx('input', {
         type: 'text',
         className: className === undefined ? 'dshce-field' : `dshce-field ${className}`,
@@ -536,14 +710,14 @@ window.__ModuleLoader__.load({
     }
 
     /** Format one localized string with `{name}` parameters. */
-    function format(template, params) {
+    function format(template: string, params?: Record<string, unknown>): string {
       let out = String(template)
       for (const [key, value] of Object.entries(params ?? {})) out = out.split(`{${key}}`).join(String(value))
       return out
     }
 
     /** Human-readable byte size for the chosen file. */
-    function formatBytes(bytes) {
+    function formatBytes(bytes: unknown): string {
       const n = Number(bytes) || 0
       if (n < 1024) return `${n} B`
       if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
@@ -554,11 +728,20 @@ window.__ModuleLoader__.load({
 
     /** Owns the dialog state for every session and performs the export calls. */
     var ChatExportController = class {
+      /** The fetch implementation (injectable for tests). */
+      fetcher: Fetcher
+      /** The browser save operation. */
+      save: Saver
+      /** The snapshot store the components subscribe to. */
+      store: any
+      /** Set once the plugin is disposed, so late responses are ignored. */
+      disposed: boolean
+
       /**
        * @param fetcher - fetch implementation (injectable for tests).
        * @param save - browser save operation.
        */
-      constructor(fetcher = (input, init) => fetch(input, init), save = downloadUrl) {
+      constructor(fetcher: Fetcher = (input, init) => fetch(input, init), save: Saver = downloadUrl) {
         this.fetcher = fetcher
         this.save = save
         this.store = clientStore.createSnapshotStore({ bySession: {} })
@@ -566,21 +749,21 @@ window.__ModuleLoader__.load({
       }
 
       /** The entry for one session, creating it on first use. */
-      entryOf(sessionId) {
+      entryOf(sessionId: string): DialogEntry {
         const key = String(sessionId)
         const existing = this.store.getSnapshot().bySession[key]
         if (existing !== undefined) return existing
         const fresh = defaultEntry()
-        this.store.update((state) => {
+        this.store.update((state: any) => {
           state.bySession = { ...state.bySession, [key]: fresh }
         })
         return fresh
       }
 
       /** Patch one session's entry. */
-      patch(sessionId, changes) {
+      patch(sessionId: string, changes: EntryPatch): void {
         const key = String(sessionId)
-        this.store.update((state) => {
+        this.store.update((state: any) => {
           // Merge over a fresh default so an entry created before a field was
           // added still gets every key the components read.
           const current = { ...defaultEntry(), ...(state.bySession[key] ?? {}) }
@@ -595,30 +778,64 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** Open the dialog on the export tab. */
-      open(sessionId) {
-        this.patch(sessionId, { open: true, error: null, tab: 'export', impPreview: null, impError: null })
+      /**
+       * Open the dialog on the export tab.
+       *
+       * The option switches are taken from the remembered form rather than from
+       * whatever this session's entry happens to hold: an entry is created the
+       * first time its header renders, so a session visited earlier in the day
+       * would otherwise open with yesterday's switches while the panel claims to
+       * remember your choices. Import/compose fields, the directory, and the
+       * preview stay per-session.
+       */
+      open(sessionId: string): void {
+        this.patch(sessionId, {
+          open: true,
+          form: loadSavedForm(),
+          error: null,
+          tab: 'export',
+          impPreview: null,
+          impError: null,
+        })
       }
 
       /** Close the dialog without cancelling an in-flight request. */
-      close(sessionId) {
-        this.patch(sessionId, { open: false, error: null, preview: null, impPreview: null, impError: null })
-      }
-
-      /** Set one form field. */
-      setField(sessionId, key, value) {
-        const entry = this.entryOf(sessionId)
-        this.patch(sessionId, { form: { ...entry.form, [key]: value }, error: null })
+      close(sessionId: string): void {
+        this.patch(sessionId, {
+          open: false,
+          error: null,
+          preview: null,
+          previewStale: false,
+          impPreview: null,
+          impError: null,
+        })
       }
 
       /**
-       * Adopt the request a `/export-md` line parsed to.
+       * Set one form field.
+       *
+       * A switch the preview was rendered with makes that preview stale, so the
+       * panel says so and offers a refresh instead of quietly describing an
+       * export that would no longer come out the same way.
+       */
+      setField(sessionId: string, key: string, value: any): void {
+        const entry = this.entryOf(sessionId)
+        const changed = entry.form[key as keyof FormState] !== value
+        this.patch(sessionId, {
+          form: { ...entry.form, [key]: value } as FormState,
+          error: null,
+          ...(changed && entry.preview !== null ? { previewStale: true } : {}),
+        })
+      }
+
+      /**
+       * Adopt the request a `/export-chat` line parsed to.
        *
        * The host owns the grammar, so the dialog asks it what the line meant
        * instead of re-parsing it here; a line the host rejected never reaches
        * this point.
        */
-      async adoptPending(sessionId) {
+      async adoptPending(sessionId: string): Promise<void> {
         try {
           const url = new URL(`${API}.pending`, window.location.origin)
           url.searchParams.set('sessionId', String(sessionId))
@@ -638,11 +855,18 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** Query parameters for the current form. */
-      paramsOf(entry) {
+      /**
+       * Query parameters for the current form.
+       *
+       * Every switch in the dialog is sent, derived from `defaultForm()` rather
+       * than from a hand-kept list: a field the host reads but this loop forgot
+       * would be a switch that looks live and exports nothing.
+       */
+      paramsOf(entry: DialogEntry): URLSearchParams {
         const params = new URLSearchParams()
         params.set('format', entry.form.format)
-        for (const key of ['thinking', 'tools', 'system', 'injected', 'timestamps', 'usage', 'scope', 'images', 'toolResultLimit']) {
+        for (const key of Object.keys(defaultForm()) as Array<keyof FormState>) {
+          if (key === 'format' || key === 'withLog') continue
           params.set(key, String(entry.form[key]))
         }
         // A ZIP that cannot be re-imported is a trap: always carry the sidecar
@@ -652,7 +876,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Build the export URL for one session. */
-      urlOf(sessionId, entry) {
+      urlOf(sessionId: string, entry: DialogEntry): URL {
         const url = new URL(`${API}.export`, window.location.origin)
         url.searchParams.set('sessionId', String(sessionId))
         for (const [key, value] of this.paramsOf(entry)) url.searchParams.set(key, value)
@@ -660,7 +884,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Fetch the archive as a Blob so the browser save keeps the real filename. */
-      async download(sessionId) {
+      async download(sessionId: string): Promise<void> {
         const entry = this.entryOf(sessionId)
         this.patch(sessionId, { busy: true, error: null })
         try {
@@ -676,7 +900,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Write the artifact into a directory through the host's filesystem. */
-      async saveToDirectory(sessionId) {
+      async saveToDirectory(sessionId: string): Promise<void> {
         const entry = this.entryOf(sessionId)
         if (entry.form.format === 'zip') {
           this.patch(sessionId, { error: 'save-zip' })
@@ -697,35 +921,45 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** Load the Markdown preview excerpt. */
-      async loadPreview(sessionId) {
+      /** Show the Markdown preview excerpt, or hide it when it is already open. */
+      async loadPreview(sessionId: string): Promise<void> {
         const entry = this.entryOf(sessionId)
         if (entry.preview !== null) {
-          this.patch(sessionId, { preview: null })
+          this.patch(sessionId, { preview: null, previewStale: false })
           return
         }
+        await this.refreshPreview(sessionId)
+      }
+
+      /**
+       * Re-render the preview with the current form, discarding the cached one.
+       *
+       * The whole form is sent, not just the three switches that have their own
+       * query line: the preview goes through the same option surface as the
+       * export, so what it shows is what the export would produce.
+       */
+      async refreshPreview(sessionId: string): Promise<void> {
+        const entry = this.entryOf(sessionId)
         this.patch(sessionId, { previewLoading: true, error: null })
         try {
           const url = new URL(`${API}.preview`, window.location.origin)
           url.searchParams.set('sessionId', String(sessionId))
-          url.searchParams.set('thinking', entry.form.thinking ? '1' : '0')
-          url.searchParams.set('tools', entry.form.tools ? '1' : '0')
-          url.searchParams.set('scope', entry.form.scope)
+          for (const [key, value] of this.paramsOf(entry)) url.searchParams.set(key, value)
           const response = await this.fetcher(url, { method: 'GET' })
           if (!response.ok) throw new Error(await failureText(response))
-          this.patch(sessionId, { preview: await response.text(), previewLoading: false })
+          this.patch(sessionId, { preview: await response.text(), previewLoading: false, previewStale: false })
         } catch (error) {
           this.patch(sessionId, { previewLoading: false, error: messageOf(error) })
         }
       }
 
       /** Switch the dialog between the export and import tabs. */
-      setTab(sessionId, tab) {
+      setTab(sessionId: string, tab: string): void {
         this.patch(sessionId, { tab, error: null, impError: null })
       }
 
       /** Read a chosen file into memory; nothing is sent until import runs. */
-      async chooseImportFile(sessionId, file) {
+      async chooseImportFile(sessionId: string, file: File | null | undefined): Promise<void> {
         if (file === null || file === undefined) return
         try {
           const name = typeof file.name === 'string' ? file.name : ''
@@ -737,7 +971,9 @@ window.__ModuleLoader__.load({
             let binary = ''
             const chunk = 0x8000
             for (let index = 0; index < bytes.length; index += chunk) {
-              binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk))
+              // `apply` rather than a spread: a 32 KiB spread would be a call
+              // with 32 768 arguments, which some engines refuse.
+              binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(index, index + chunk)))
             }
             this.patch(sessionId, { impName: name, impText: '', impZip: btoa(binary), impKind: 'zip', impSize: typeof file.size === 'number' ? file.size : 0, impDragging: false, impPreview: null, impError: null })
             return
@@ -755,31 +991,33 @@ window.__ModuleLoader__.load({
       }
 
       /** Highlight (or clear) the drop target while a file is dragged over it. */
-      setDragging(sessionId, value) {
+      setDragging(sessionId: string, value: unknown): void {
         this.patch(sessionId, { impDragging: value === true })
       }
 
       /** Set one import option (title or working directory). */
-      setImportField(sessionId, key, value) {
-        this.patch(sessionId, { [key]: value, impPreview: null, impError: null })
+      setImportField(sessionId: string, key: string, value: any): void {
+        this.patch(sessionId, { [key]: value, impPreview: null, impError: null } as EntryPatch)
       }
 
       // --- composing a dialogue ------------------------------------------------
 
       /** Set one composer field (title or working directory). */
-      setComposeField(sessionId, key, value) {
-        this.patch(sessionId, { [key]: value, compError: null, compResult: null })
+      setComposeField(sessionId: string, key: string, value: any): void {
+        this.patch(sessionId, { [key]: value, compError: null, compResult: null } as EntryPatch)
       }
 
       /** Edit one authored message. */
-      setComposeMessage(sessionId, index, patch) {
+      setComposeMessage(sessionId: string, index: number, patch: Partial<ComposeMessage>): void {
         const entry = this.entryOf(sessionId)
-        const messages = (entry.compMessages ?? []).map((message, at) => (at === index ? { ...message, ...patch } : message))
+        const messages = (entry.compMessages ?? []).map((message, at) =>
+          at === index ? { ...message, ...patch } : message,
+        )
         this.patch(sessionId, { compMessages: messages, compError: null, compResult: null })
       }
 
       /** Append one empty message box. */
-      addComposeMessage(sessionId, role) {
+      addComposeMessage(sessionId: string, role: string): void {
         const entry = this.entryOf(sessionId)
         this.patch(sessionId, {
           compMessages: [...(entry.compMessages ?? []), blankMessage(role)],
@@ -789,7 +1027,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Append a whole round: one user message and the model's answer. */
-      addComposeRound(sessionId) {
+      addComposeRound(sessionId: string): void {
         const entry = this.entryOf(sessionId)
         this.patch(sessionId, {
           compMessages: [...(entry.compMessages ?? []), blankMessage('user'), blankMessage('assistant')],
@@ -799,7 +1037,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Drop one message box. */
-      removeComposeMessage(sessionId, index) {
+      removeComposeMessage(sessionId: string, index: number): void {
         const entry = this.entryOf(sessionId)
         this.patch(sessionId, {
           compMessages: (entry.compMessages ?? []).filter((_message, at) => at !== index),
@@ -809,7 +1047,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Move one message box up (-1) or down (+1). */
-      moveComposeMessage(sessionId, index, delta) {
+      moveComposeMessage(sessionId: string, index: number, delta: number): void {
         const entry = this.entryOf(sessionId)
         const messages = [...(entry.compMessages ?? [])]
         const target = index + delta
@@ -820,7 +1058,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Load the workspace list once, for the composer's picker. */
-      async loadWorkspaces(sessionId) {
+      async loadWorkspaces(sessionId: string): Promise<void> {
         // The tab calls this while rendering, so the flag has to be set even
         // when the request fails - otherwise a failed load would re-render and
         // ask again forever.
@@ -837,7 +1075,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Create a session out of the authored messages. */
-      async runCompose(sessionId) {
+      async runCompose(sessionId: string): Promise<void> {
         const entry = this.entryOf(sessionId)
         const messages = (entry.compMessages ?? []).filter((message) => (message.text ?? '').trim() !== '')
         if (messages.length === 0) {
@@ -870,7 +1108,7 @@ window.__ModuleLoader__.load({
       }
 
       /** Dry-run or perform the import through the host route. */
-      async runImport(sessionId, dryRun) {
+      async runImport(sessionId: string, dryRun: unknown): Promise<void> {
         const entry = this.entryOf(sessionId)
         const isZip = entry.impKind === 'zip'
         const hasContent = isZip ? (entry.impZip ?? '') !== '' : (entry.impText ?? '').trim() !== ''
@@ -918,19 +1156,19 @@ window.__ModuleLoader__.load({
       }
 
       /** Clear a transient notice. */
-      clearNotice(sessionId) {
+      clearNotice(sessionId: string): void {
         this.patch(sessionId, { notice: null })
       }
 
       /** Mark the dialog closed and stop accepting new work. */
-      dispose() {
+      dispose(): void {
         this.disposed = true
         this.store.set({ bySession: {} })
       }
     }
 
     /** Hand a Blob to the browser download manager. */
-    function downloadUrl(blob, filename) {
+    function downloadUrl(blob: Blob, filename: string): void {
       const href = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = href
@@ -945,18 +1183,18 @@ window.__ModuleLoader__.load({
     }
 
     /** The filename the server chose, falling back to a local guess. */
-    function filenameOf(response, format) {
+    function filenameOf(response: Response, format: string): string {
       const disposition = response.headers.get('content-disposition') ?? ''
       const extended = /filename\*=UTF-8''([^;]+)/iu.exec(disposition)
-      if (extended !== null) return decodeURIComponent(extended[1])
+      if (extended !== null) return decodeURIComponent(extended[1] as string)
       const plain = /filename="([^"]+)"/iu.exec(disposition)
-      if (plain !== null) return plain[1]
+      if (plain !== null) return plain[1] as string
       const extension = format === 'md' ? 'md' : format === 'html' ? 'html' : format === 'txt' ? 'txt' : format === 'log' ? 'jsonl' : 'zip'
       return `dsh-chat-export.${extension}`
     }
 
     /** The most useful message a failure response can carry. */
-    async function failureText(response) {
+    async function failureText(response: Response): Promise<string> {
       try {
         const body = await response.json()
         if (typeof body.error === 'string') return body.error
@@ -967,14 +1205,24 @@ window.__ModuleLoader__.load({
     }
 
     /** Message text of an unknown thrown value. */
-    function messageOf(error) {
+    function messageOf(error: unknown): string {
       return error instanceof Error ? error.message : String(error)
     }
 
     // --- react ----------------------------------------------------------------
 
     /** A small pill selector over a fixed set of choices. */
-    function ChoiceRow({ value, choices, onChange, t }) {
+    function ChoiceRow({
+      value,
+      choices,
+      onChange,
+      t,
+    }: {
+      value: string
+      choices: Array<{ value: string; label: string; hint?: string }>
+      onChange: (value: string) => void
+      t: Translate
+    }) {
       return jsx('div', {
         className: 'dshce-pills',
         role: 'radiogroup',
@@ -996,7 +1244,17 @@ window.__ModuleLoader__.load({
     }
 
     /** A labelled switch in the two-column content grid. */
-    function SwitchRow({ labelKey, checked, onChange, t }) {
+    function SwitchRow({
+      labelKey,
+      checked,
+      onChange,
+      t,
+    }: {
+      labelKey: string
+      checked: boolean
+      onChange: (value: boolean) => void
+      t: Translate
+    }) {
       return jsx('div', {
         className: 'dshce-switch-row',
         children: [
@@ -1007,7 +1265,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The two-tab switch at the top of the dialog. */
-    function TabRow({ tab, onChange, t }) {
+    function TabRow({ tab, onChange, t }: { tab: string; onChange: (value: string) => void; t: Translate }) {
       return jsx('div', {
         className: 'dshce-tabs',
         role: 'tablist',
@@ -1029,10 +1287,11 @@ window.__ModuleLoader__.load({
     }
 
     /** The export tab's form. */
-    function ExportBody({ sessionId, entry, controller, t }) {
+    function ExportBody({ sessionId, entry, controller, t }: PaneProps) {
       const form = entry.form
-      const set = (key, value) => controller.setField(sessionId, key, value)
-      return jsxs(Fragment, {
+      const set = (key: string, value: any): void => controller.setField(sessionId, key, value)
+      return jsxs('div', {
+        className: 'dshce-export-scroll',
         children: [
           jsxs('div', {
             className: 'dshce-group',
@@ -1041,12 +1300,13 @@ window.__ModuleLoader__.load({
               jsx(ChoiceRow, {
                 t,
                 value: form.format,
-                onChange: (value) => set('format', value),
+                onChange: (value: string) => set('format', value),
                 choices: [
+                  // Plain text leads because it is the default.
+                  { value: 'txt', label: 'format.txt', hint: 'format.txt.hint' },
                   { value: 'md', label: 'format.md', hint: 'format.md.hint' },
                   { value: 'html', label: 'format.html', hint: 'format.html.hint' },
                   { value: 'zip', label: 'format.zip', hint: 'format.zip.hint' },
-                  { value: 'txt', label: 'format.txt', hint: 'format.txt.hint' },
                   { value: 'log', label: 'format.log', hint: 'format.log.hint' },
                 ],
               }),
@@ -1059,7 +1319,7 @@ window.__ModuleLoader__.load({
               jsx(ChoiceRow, {
                 t,
                 value: form.scope,
-                onChange: (value) => set('scope', value),
+                onChange: (value: string) => set('scope', value),
                 choices: [
                   { value: 'full', label: 'scope.full', hint: 'scope.full.hint' },
                   { value: 'surface', label: 'scope.surface', hint: 'scope.surface.hint' },
@@ -1073,7 +1333,7 @@ window.__ModuleLoader__.load({
                   jsx(ChoiceRow, {
                     t,
                     value: form.images,
-                    onChange: (value) => set('images', value),
+                    onChange: (value: string) => set('images', value),
                     choices: [
                       { value: 'auto', label: 'images.auto', hint: 'images.auto.hint' },
                       { value: 'embed', label: 'images.embed' },
@@ -1092,15 +1352,15 @@ window.__ModuleLoader__.load({
                 className: 'dshce-switches',
                 children: [
                   // The four that are the conversation, in reading order.
-                  jsx(SwitchRow, { t, labelKey: 'content.userInput', checked: form.userInput, onChange: (v) => set('userInput', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.modelOutput', checked: form.modelOutput, onChange: (v) => set('modelOutput', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.thinking', checked: form.thinking, onChange: (v) => set('thinking', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.system', checked: form.system, onChange: (v) => set('system', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.tools', checked: form.tools, onChange: (v) => set('tools', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.injected', checked: form.injected, onChange: (v) => set('injected', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.timestamps', checked: form.timestamps, onChange: (v) => set('timestamps', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.usage', checked: form.usage, onChange: (v) => set('usage', v) }),
-                  jsx(SwitchRow, { t, labelKey: 'content.subagents', checked: form.subagents !== false, onChange: (v) => set('subagents', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.userInput', checked: form.userInput, onChange: (v: boolean) => set('userInput', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.modelOutput', checked: form.modelOutput, onChange: (v: boolean) => set('modelOutput', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.thinking', checked: form.thinking, onChange: (v: boolean) => set('thinking', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.system', checked: form.system, onChange: (v: boolean) => set('system', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.tools', checked: form.tools, onChange: (v: boolean) => set('tools', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.injected', checked: form.injected, onChange: (v: boolean) => set('injected', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.timestamps', checked: form.timestamps, onChange: (v: boolean) => set('timestamps', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.usage', checked: form.usage, onChange: (v: boolean) => set('usage', v) }),
+                  jsx(SwitchRow, { t, labelKey: 'content.subagents', checked: form.subagents !== false, onChange: (v: boolean) => set('subagents', v) }),
                 ],
               }),
             ],
@@ -1112,7 +1372,7 @@ window.__ModuleLoader__.load({
               jsx(ChoiceRow, {
                 t,
                 value: entry.mode,
-                onChange: (value) => controller.patch(sessionId, { mode: value, error: null }),
+                onChange: (value: string) => controller.patch(sessionId, { mode: value, error: null }),
                 choices: [
                   { value: 'download', label: 'output.download' },
                   { value: 'save', label: 'output.save' },
@@ -1123,18 +1383,32 @@ window.__ModuleLoader__.load({
                     className: 'dshce-input',
                     value: entry.directory,
                     placeholder: t('output.save.placeholder'),
-                    onChange: (event) => controller.patch(sessionId, { directory: event.target.value }),
+                    onChange: (event: any) => controller.patch(sessionId, { directory: event.target.value }),
                   })
                 : null,
             ],
           }),
           entry.previewLoading || entry.preview !== null
-            ? jsx('div', {
+            ? jsxs('div', {
                 className: 'dshce-group',
-                children: jsx('pre', {
-                  className: 'dshce-preview',
-                  children: entry.previewLoading ? t('preview.loading') : entry.preview || t('preview.empty'),
-                }),
+                children: [
+                  // The refresh control sits on the preview itself: the switches
+                  // above can change what an export would contain, and a preview
+                  // that silently kept describing the old ones would be a lie.
+                  jsxs('div', {
+                    className: 'dshce-preview-head',
+                    children: [
+                      jsx('span', { className: 'dshce-preview-title', children: t('field.preview') }),
+                      entry.previewStale === true
+                        ? jsx('span', { className: 'dshce-preview-stale', children: t('preview.stale') })
+                        : null,
+                    ],
+                  }),
+                  jsx('pre', {
+                    className: 'dshce-preview',
+                    children: entry.previewLoading ? t('preview.loading') : entry.preview || t('preview.empty'),
+                  }),
+                ],
               })
             : null,
           entry.error === null
@@ -1149,7 +1423,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The export tab's footer buttons. */
-    function ExportFooter({ sessionId, entry, controller, t }) {
+    function ExportFooter({ sessionId, entry, controller, t }: PaneProps) {
       const form = entry.form
       return jsxs(Fragment, {
         children: [
@@ -1159,6 +1433,14 @@ window.__ModuleLoader__.load({
             disabled: entry.busy,
             onClick: () => controller.loadPreview(sessionId),
             children: entry.preview === null ? t('preview.show') : t('preview.hide'),
+          }),
+          jsx(primitives.Button, {
+            variant: 'ghost',
+            size: 'md',
+            className: 'dshce-preview-refresh',
+            disabled: entry.busy || entry.previewLoading,
+            onClick: () => controller.refreshPreview(sessionId),
+            children: entry.previewLoading ? t('preview.loading') : t('preview.refresh'),
           }),
           jsx(primitives.Button, {
             variant: 'ghost',
@@ -1181,20 +1463,20 @@ window.__ModuleLoader__.load({
     }
 
     /** The import tab's form. */
-    function ImportBody({ sessionId, entry, controller, t }) {
+    function ImportBody({ sessionId, entry, controller, t }: PaneProps) {
       const preview = entry.impPreview ?? null
       const name = entry.impName ?? ''
       const hasFile = name !== ''
       const dragging = entry.impDragging === true
-      const onDragOver = (event) => {
+      const onDragOver = (event: any): void => {
         event.preventDefault()
         if (event.dataTransfer !== null && event.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'copy'
         if (!dragging) controller.setDragging(sessionId, true)
       }
-      const onDragLeave = (event) => {
+      const onDragLeave = (event: any): void => {
         if (!event.currentTarget.contains(event.relatedTarget)) controller.setDragging(sessionId, false)
       }
-      const onDrop = (event) => {
+      const onDrop = (event: any): void => {
         event.preventDefault()
         controller.setDragging(sessionId, false)
         const file = event.dataTransfer?.files?.[0]
@@ -1221,7 +1503,7 @@ window.__ModuleLoader__.load({
                       type: 'file',
                       className: 'dshce-file-input',
                       accept: '.jsonl,.json,.md,.markdown,.txt,.html,.htm,.zip,text/plain,text/html,application/json,application/zip',
-                      onChange: (event) => {
+                      onChange: (event: any) => {
                         controller.chooseImportFile(sessionId, event.target.files?.[0])
                         // Reset so choosing the same file again still fires.
                         event.target.value = ''
@@ -1267,14 +1549,14 @@ window.__ModuleLoader__.load({
                   className: 'dshce-input',
                   value: entry.impTitle ?? '',
                   placeholder: t('import.title.placeholder'),
-                  onChange: (event) => controller.setImportField(sessionId, 'impTitle', event.target.value),
+                  onChange: (event: any) => controller.setImportField(sessionId, 'impTitle', event.target.value),
                 }),
                 jsx('span', { className: 'dshce-field-label', children: t('import.cwd.label') }),
                 jsx(TextField, {
                   className: 'dshce-input',
                   value: entry.impCwd ?? '',
                   placeholder: t('import.cwd.placeholder'),
-                  onChange: (event) => controller.setImportField(sessionId, 'impCwd', event.target.value),
+                  onChange: (event: any) => controller.setImportField(sessionId, 'impCwd', event.target.value),
                 }),
               ],
             }),
@@ -1294,7 +1576,9 @@ window.__ModuleLoader__.load({
                       ? null
                       : jsx('ul', {
                           className: 'dshce-warnings',
-                          children: preview.warnings.map((warning, index) => jsx('li', { key: index, children: warning })),
+                          children: (preview.warnings ?? []).map((warning: string, index: number) =>
+                            jsx('li', { key: index, children: warning }),
+                          ),
                         }),
                   ],
                 })
@@ -1315,7 +1599,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The import tab's footer buttons. */
-    function ImportFooter({ sessionId, entry, controller, t }) {
+    function ImportFooter({ sessionId, entry, controller, t }: PaneProps) {
       const hasFile = (entry.impText ?? '') !== '' || (entry.impZip ?? '') !== ''
       const busy = entry.impBusy === true
       return jsxs(Fragment, {
@@ -1353,12 +1637,12 @@ window.__ModuleLoader__.load({
     const MIN_DIALOG_H = 320
 
     /** Keep a number inside a range. */
-    function clamp(value, min, max) {
+    function clamp(value: number, min: number, max: number): number {
       return Math.min(max, Math.max(min, value))
     }
 
     /** The remembered dialog box, or null when there is none. */
-    function loadDialogSize() {
+    function loadDialogSize(): Box | null {
       if (typeof window === 'undefined' || window.localStorage === undefined) return null
       try {
         const raw = window.localStorage.getItem(SIZE_KEY)
@@ -1375,7 +1659,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Remember a box, or forget it when `size` is null. */
-    function storeDialogSize(size) {
+    function storeDialogSize(size: Box | null): void {
       if (typeof window === 'undefined' || window.localStorage === undefined) return
       try {
         if (size === null) window.localStorage.removeItem(SIZE_KEY)
@@ -1386,7 +1670,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The viewport-bounded limits one drag has to respect. */
-    function dialogLimits() {
+    function dialogLimits(): DialogLimits {
       const width = typeof window === 'undefined' ? 1280 : window.innerWidth
       const height = typeof window === 'undefined' ? 800 : window.innerHeight
       return {
@@ -1405,7 +1689,7 @@ window.__ModuleLoader__.load({
      * sliding it sideways. That is predictable, and it never fights the layout
      * that keeps the dialog centred.
      */
-    function resizedBox(start, delta, direction, limits) {
+    function resizedBox(start: Box, delta: { dx: number; dy: number }, direction: string, limits: DialogLimits): Box {
       let width = start.width
       let height = start.height
       if (direction.indexOf('e') !== -1) width = start.width + delta.dx
@@ -1419,25 +1703,25 @@ window.__ModuleLoader__.load({
     }
 
     /** Apply one box to the dialog element, pinning it so flex cannot undo it. */
-    function applyBox(dialog, box) {
+    function applyBox(dialog: HTMLElement, box: Box): void {
       dialog.style.width = `${box.width}px`
       dialog.style.height = `${box.height}px`
-      // A pinned height has to scroll, or the footer is pushed out of the box.
-      dialog.style.overflowY = 'auto'
+      // Keep the controls outside the export body's scroll area.
+      dialog.style.overflowY = dialog.querySelector('.dshce-export-scroll') ? 'hidden' : 'auto'
     }
 
     /** Resize the dialog by dragging one edge or corner. */
-    function beginResize(event, direction) {
-      const handle = event.currentTarget
-      const dialog = handle.closest === undefined ? null : handle.closest('.dshce-modal')
+    function beginResize(event: any, direction: string): void {
+      const handle: any = event.currentTarget
+      const dialog: HTMLElement | null = handle.closest === undefined ? null : handle.closest('.dshce-modal')
       if (dialog === null) return
       event.preventDefault()
       const box = dialog.getBoundingClientRect()
-      const start = { width: box.width, height: box.height }
+      const start: Box = { width: box.width, height: box.height }
       const origin = { x: event.clientX, y: event.clientY }
       const limits = dialogLimits()
       applyBox(dialog, start)
-      const move = (moveEvent) => {
+      const move = (moveEvent: any): void => {
         applyBox(
           dialog,
           resizedBox(start, { dx: moveEvent.clientX - origin.x, dy: moveEvent.clientY - origin.y }, direction, limits),
@@ -1462,8 +1746,9 @@ window.__ModuleLoader__.load({
     }
 
     /** Forget the dragged size and go back to the stylesheet's box. */
-    function resetDialogSize(event) {
-      const dialog = event.currentTarget.closest === undefined ? null : event.currentTarget.closest('.dshce-modal')
+    function resetDialogSize(event: any): void {
+      const dialog: HTMLElement | null =
+        event.currentTarget.closest === undefined ? null : event.currentTarget.closest('.dshce-modal')
       if (dialog === null) return
       dialog.style.width = ''
       dialog.style.height = ''
@@ -1472,9 +1757,9 @@ window.__ModuleLoader__.load({
     }
 
     /** Re-apply the remembered box once the dialog exists in the DOM. */
-    function applySavedSize(node) {
+    function applySavedSize(node: any): void {
       if (node === null || node.closest === undefined) return
-      const dialog = node.closest('.dshce-modal')
+      const dialog: HTMLElement | null = node.closest('.dshce-modal')
       if (dialog === null) return
       const saved = loadDialogSize()
       if (saved === null) return
@@ -1486,7 +1771,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The eight drag handles. Double-click any of them to reset the box. */
-    function ResizeHandles() {
+    function ResizeHandles(): any {
       return jsx('div', {
         className: 'dshce-rz-layer',
         ref: applySavedSize,
@@ -1494,7 +1779,7 @@ window.__ModuleLoader__.load({
           jsx('div', {
             key: direction,
             className: `dshce-rz dshce-rz-${direction}`,
-            onPointerDown: (event) => beginResize(event, direction),
+            onPointerDown: (event: any) => beginResize(event, direction),
             onDoubleClick: resetDialogSize,
           }),
         ),
@@ -1502,10 +1787,17 @@ window.__ModuleLoader__.load({
     }
 
     /** One authored message: role, its reasoning, and its body. */
-    function ComposeCard({ sessionId, index, message, total, controller, t }) {
+    function ComposeCard({
+      sessionId,
+      index,
+      message,
+      total,
+      controller,
+      t,
+    }: PaneProps & { index: number; message: ComposeMessage; total: number }) {
       const isUser = message.role !== 'assistant'
-      const set = (patch) => controller.setComposeMessage(sessionId, index, patch)
-      const tool = (label, glyph, disabled, onClick) =>
+      const set = (patch: Partial<ComposeMessage>): void => controller.setComposeMessage(sessionId, index, patch)
+      const tool = (label: string, glyph: string, disabled: boolean, onClick: () => void): any =>
         jsx('button', {
           type: 'button',
           className: 'dshce-comp-tool',
@@ -1545,7 +1837,7 @@ window.__ModuleLoader__.load({
                     rows: 2,
                     value: message.reasoning,
                     placeholder: t('compose.cot.placeholder'),
-                    onChange: (event) => set({ reasoning: event.target.value }),
+                    onChange: (event: any) => set({ reasoning: event.target.value }),
                   }),
                 ],
               }),
@@ -1558,7 +1850,7 @@ window.__ModuleLoader__.load({
                 rows: 3,
                 value: message.text,
                 placeholder: t('compose.text.placeholder'),
-                onChange: (event) => set({ text: event.target.value }),
+                onChange: (event: any) => set({ text: event.target.value }),
               }),
             ],
           }),
@@ -1567,7 +1859,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The composer tab: write a dialogue, name it, choose where it lands. */
-    function ComposeBody({ sessionId, entry, controller, t }) {
+    function ComposeBody({ sessionId, entry, controller, t }: PaneProps) {
       if (entry.workspacesLoaded !== true) controller.loadWorkspaces(sessionId)
       const messages = entry.compMessages ?? []
       const workspaces = entry.workspaces ?? []
@@ -1594,7 +1886,7 @@ window.__ModuleLoader__.load({
                     className: 'dshce-input',
                     value: entry.compTitle,
                     placeholder: t('compose.title.placeholder'),
-                    onChange: (event) => controller.setComposeField(sessionId, 'compTitle', event.target.value),
+                    onChange: (event: any) => controller.setComposeField(sessionId, 'compTitle', event.target.value),
                   }),
                 ],
               }),
@@ -1605,7 +1897,7 @@ window.__ModuleLoader__.load({
                   jsx('select', {
                     className: 'dshce-select',
                     value: entry.compCwd,
-                    onChange: (event) => controller.setComposeField(sessionId, 'compCwd', event.target.value),
+                    onChange: (event: any) => controller.setComposeField(sessionId, 'compCwd', event.target.value),
                     children: [
                       jsx('option', { value: '', children: t('compose.cwd.default') }),
                       ...workspaces.map((workspace) =>
@@ -1623,7 +1915,7 @@ window.__ModuleLoader__.load({
                 className: 'dshce-input dshce-comp-meta-extra',
                 value: entry.compCustomCwd,
                 placeholder: t('compose.cwd.placeholder'),
-                onChange: (event) => controller.setComposeField(sessionId, 'compCustomCwd', event.target.value),
+                onChange: (event: any) => controller.setComposeField(sessionId, 'compCustomCwd', event.target.value),
               })
             : null,
           jsx('div', {
@@ -1661,7 +1953,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The composer's footer: cancel, or create the session. */
-    function ComposeFooter({ sessionId, entry, controller, t }) {
+    function ComposeFooter({ sessionId, entry, controller, t }: PaneProps) {
       const busy = entry.compBusy === true
       const empty = (entry.compMessages ?? []).every((message) => (message.text ?? '').trim() === '')
       return jsxs(Fragment, {
@@ -1685,13 +1977,13 @@ window.__ModuleLoader__.load({
     }
 
     /** The one dialog behind the header button: export and import tabs. */
-    function ExportDialog({ sessionId, entry, controller, t }) {
+    function ExportDialog({ sessionId, entry, controller, t }: PaneProps) {
       if (!entry.open) return null
       const tab = entry.tab ?? 'export'
       const isImport = tab === 'import'
       const isCompose = tab === 'compose'
-      const Body = isCompose ? ComposeBody : isImport ? ImportBody : ExportBody
-      const Footer = isCompose ? ComposeFooter : isImport ? ImportFooter : ExportFooter
+      const Body: (props: PaneProps) => any = isCompose ? ComposeBody : isImport ? ImportBody : ExportBody
+      const Footer: (props: PaneProps) => any = isCompose ? ComposeFooter : isImport ? ImportFooter : ExportFooter
       const titleKey = isCompose ? 'compose.dialog.title' : isImport ? 'import.dialog.title' : 'dialog.title'
       const descriptionKey = isCompose
         ? 'compose.dialog.description'
@@ -1708,7 +2000,7 @@ window.__ModuleLoader__.load({
         footer: jsx(Footer, { sessionId, entry, controller, t }),
         children: jsxs(Fragment, {
           children: [
-            jsx(TabRow, { tab, onChange: (value) => controller.setTab(sessionId, value), t }),
+            jsx(TabRow, { tab, onChange: (value: string) => controller.setTab(sessionId, value), t }),
             jsx(Body, { sessionId, entry, controller, t }),
             jsx(ResizeHandles, {}),
           ],
@@ -1717,9 +2009,14 @@ window.__ModuleLoader__.load({
     }
 
     /** The Session header entry point. */
-    function HeaderAction(props) {
+    function HeaderAction(props: {
+      sessionId: string
+      useChatExport: (select: (state: any) => any) => any
+      controller: any
+      t: Translate
+    }) {
       const { sessionId, useChatExport, controller, t } = props
-      const entry = useChatExport((state) => state.bySession[String(sessionId)]) ?? defaultEntry()
+      const entry: DialogEntry = useChatExport((state: any) => state.bySession[String(sessionId)]) ?? defaultEntry()
       const notice = entry.notice
       return jsxs(Fragment, {
         children: [
@@ -1773,15 +2070,15 @@ window.__ModuleLoader__.load({
 
     // --- plugin ---------------------------------------------------------------
 
-    function apply(ctx) {
+    function apply(ctx: any): void {
       const controller = new ChatExportController()
       ctx.effect(() => () => controller.dispose(), 'dsh-chat-export: dialog lifecycle')
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-chat-export: dictionaries')
 
-      // `/export-md` runs on the host, which owns the argument grammar; the
+      // `/export-chat` runs on the host, which owns the argument grammar; the
       // browser half only asks what the line meant and opens the dialog on it.
-      ctx.on('command/executed', (sessionId, commandName, result) => {
-        if (commandName !== 'export-md') return
+      ctx.on('command/executed', (sessionId: string, commandName: string, result: any) => {
+        if (commandName !== 'export-chat') return
         if (result === null || result === undefined || result.kind !== 'success') return
         void controller.adoptPending(sessionId)
       })
@@ -1812,6 +2109,11 @@ window.__ModuleLoader__.load({
     // only parts of the dialog that can be checked without a DOM.
     exports.resizedBox = resizedBox
     exports.HANDLE_CURSORS = HANDLE_CURSORS
+    // Exposed so a test can assert the dialog title matches package.json.
+    exports.locales = { zh, en }
+    exports.version = VERSION
     return module.exports
   },
-})
+}
+
+MODULE_LOADER.load(BUNDLE)

@@ -12,12 +12,76 @@
 //
 // The planner is pure and the creator is the only part that touches services,
 // so the hard rules (sequence contiguity, dropped types, remapped references)
-// are unit-testable without a host.
+// are validated without a host.
 
 import { randomUUID } from 'node:crypto'
 import { dialogueTurns, readChatbox } from './chatbox.js'
 import { SESSION_FORMAT_VERSION } from './log.js'
+import type { ParsedLog } from './log.js'
 import { idVariants } from './sources.js'
+import type {
+  DialogueBlock,
+  DialogueDocument,
+  DialogueMessage,
+  DialogueTurn,
+  HostContext,
+  SeedEvent,
+  SessionEvent,
+  SessionHeader,
+} from './types.js'
+
+/** The parent relationship one source log records. */
+export interface ParentLink {
+  parentSession?: string
+  origin?: string
+  delegationDepth?: number
+}
+
+/** What `planImport` produces. */
+export interface ImportPlan {
+  header: SessionHeader
+  events: SeedEvent[]
+  warnings: string[]
+  /** Event types that were dropped, once each. */
+  dropped: string[]
+  title: string
+}
+
+/** Options for `planImport`. */
+export interface PlanImportOptions {
+  id?: string
+  cwd?: string
+  title?: string
+  now?: number
+}
+
+/** What the transcript emitters produce. */
+export interface EmittedEvents {
+  events: SeedEvent[]
+  title: string
+  warnings: string[]
+  /** How many turns the source had. */
+  turns: number
+  /** How many messages were emitted. */
+  messages: number
+}
+
+/** One block while it is still being collected from a transcript. */
+interface BlockDraft extends DialogueBlock {
+  lines: string[]
+}
+
+/** One turn while it is still being collected from a transcript. */
+interface TurnDraft {
+  index: number
+  blocks: BlockDraft[]
+}
+
+/** A transcript split into turns, before it becomes events. */
+interface ParsedTurns {
+  title: string
+  turns: TurnDraft[]
+}
 
 /**
  * The parent relationship a source log records, normalised into the pieces the
@@ -25,12 +89,12 @@ import { idVariants } from './sources.js'
  * session, or that the recorded fields were malformed. Keeping this here (and
  * not in the host call) leaves the planner pure and testable.
  */
-function parentLinkOf(source) {
+function parentLinkOf(source: SessionHeader | undefined): ParentLink {
   const parent = source?.parentSession
   if (typeof parent !== 'string' || parent === '') return {}
-  const link = { parentSession: parent }
-  if (typeof source.origin === 'string' && source.origin !== '') link.origin = source.origin
-  if (source.delegationDepth !== undefined) {
+  const link: ParentLink = { parentSession: parent }
+  if (typeof source?.origin === 'string' && source.origin !== '') link.origin = source.origin
+  if (source?.delegationDepth !== undefined) {
     const depth = Number(source.delegationDepth)
     if (Number.isInteger(depth) && depth > 0) link.delegationDepth = depth
   }
@@ -42,14 +106,14 @@ function parentLinkOf(source) {
  * id. A raw id copied from another machine would leave a dangling link, so the
  * caller drops the relationship when this returns undefined.
  */
-function findLocalParent(sessions, parentId) {
+function findLocalParent(sessions: any, parentId: string): string | undefined {
   if (sessions === undefined || typeof sessions.get !== 'function') return undefined
   for (const variant of idVariants(parentId)) {
     try {
       const found = sessions.get(variant)
       if (found === undefined || found === null) continue
       const id = typeof found.header?.id === 'string' && found.header.id !== '' ? found.header.id : variant
-      return id
+      return id as string
     } catch {
       // Try the other spelling of the same id before giving up.
     }
@@ -62,7 +126,7 @@ function findLocalParent(sessions, parentId) {
  * the conversation. Replaying them would either lie (a `cwd` from another
  * computer) or dangle (a seq reference into an event that was dropped).
  */
-export const DROPPED_TYPES = new Set([
+export const DROPPED_TYPES: ReadonlySet<string> = new Set([
   'subagent/descriptor',
   'subagent/catalog',
   'agent/inbox/spliced',
@@ -84,7 +148,12 @@ export const DROPPED_TYPES = new Set([
 
 /** An import failure the route reports as a refusal rather than a crash. */
 export class ImportError extends Error {
-  constructor(code, message, status = 400) {
+  /** Machine-readable reason, e.g. `no-events` or `rejected`. */
+  readonly code: string
+  /** HTTP status the route should answer with. */
+  readonly status: number
+
+  constructor(code: string, message: string, status = 400) {
     super(message)
     this.name = 'ImportError'
     this.code = code
@@ -93,23 +162,25 @@ export class ImportError extends Error {
 }
 
 /** A fresh session identity in the spelling the store uses. */
-export function newSessionId() {
+export function newSessionId(): string {
   return `session-${randomUUID()}`
 }
 
 /** Rewrite one seq reference through the old-to-new map, dropping dead ones. */
-function remapSeq(value, mapping) {
+function remapSeq(value: unknown, mapping: Map<number, number>): number | undefined {
   if (typeof value !== 'number') return undefined
   return mapping.get(value)
 }
 
 /** Rewrite every seq reference a surviving event carries. */
-function remapReferences(event, mapping) {
+function remapReferences(event: SeedEvent, mapping: Map<number, number>): void {
   const data = event.data
   if (data === null || typeof data !== 'object') return
 
   if (event.type === 'session/title' && Array.isArray(data.messageSeqs)) {
-    data.messageSeqs = data.messageSeqs.map((seq) => remapSeq(seq, mapping)).filter((seq) => seq !== undefined)
+    data.messageSeqs = data.messageSeqs
+      .map((seq: unknown) => remapSeq(seq, mapping))
+      .filter((seq: number | undefined) => seq !== undefined)
   }
 
   if (event.type === 'image/offload' && Array.isArray(data.targets)) {
@@ -125,14 +196,17 @@ function remapReferences(event, mapping) {
 
   const surfaceOp = event.surfaceOp
   if (surfaceOp !== null && typeof surfaceOp === 'object') {
-    if (Array.isArray(surfaceOp.sourceEventSeqs)) {
-      surfaceOp.sourceEventSeqs = surfaceOp.sourceEventSeqs.map((seq) => remapSeq(seq, mapping)).filter((seq) => seq !== undefined)
+    const op = surfaceOp as Record<string, any>
+    if (Array.isArray(op.sourceEventSeqs)) {
+      op.sourceEventSeqs = op.sourceEventSeqs
+        .map((seq: unknown) => remapSeq(seq, mapping))
+        .filter((seq: number | undefined) => seq !== undefined)
     }
     for (const key of ['startSeq', 'endSeq', 'seq']) {
-      if (typeof surfaceOp[key] === 'number') {
-        const next = remapSeq(surfaceOp[key], mapping)
-        if (next === undefined) delete surfaceOp[key]
-        else surfaceOp[key] = next
+      if (typeof op[key] === 'number') {
+        const next = remapSeq(op[key], mapping)
+        if (next === undefined) delete op[key]
+        else op[key] = next
       }
     }
   }
@@ -150,14 +224,14 @@ function remapReferences(event, mapping) {
  * @param options - `{ id?, cwd?, title?, now? }`; `cwd` must be absolute.
  * @returns `{ header, events, warnings, dropped, title }`.
  */
-export function planImport(parsed, options = {}) {
+export function planImport(parsed: ParsedLog, options: PlanImportOptions = {}): ImportPlan {
   const now = options.now ?? Date.now()
   const events = Array.isArray(parsed.events) ? parsed.events : []
   if (events.length === 0) throw new ImportError('no-events', '这份文件里没有会话事件')
 
-  const dropped = new Map()
-  const kept = []
-  const mapping = new Map()
+  const dropped = new Map<string, number>()
+  const kept: SessionEvent[] = []
+  const mapping = new Map<number, number>()
 
   for (const event of events) {
     const type = typeof event?.type === 'string' ? event.type : ''
@@ -171,10 +245,12 @@ export function planImport(parsed, options = {}) {
     kept.push(event)
   }
 
-  if (kept.length === 0) throw new ImportError('all-dropped', '所有事件都属于机器相关或临时记录，没有可回灌的对话内容')
+  if (kept.length === 0) {
+    throw new ImportError('all-dropped', '所有事件都属于机器相关或临时记录，没有可回灌的对话内容')
+  }
 
-  const replayed = kept.map((event, index) => {
-    const next = {
+  const replayed: SeedEvent[] = kept.map((event, index) => {
+    const next: SeedEvent = {
       type: event.type,
       seq: index,
       time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : now,
@@ -188,11 +264,11 @@ export function planImport(parsed, options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd !== '' ? options.cwd : undefined
   if (cwd !== undefined && !cwd.startsWith('/')) throw new ImportError('invalid-cwd', 'cwd 必须是绝对路径')
 
-  const header = {
+  const header: SessionHeader = {
     version: SESSION_FORMAT_VERSION,
     id: typeof options.id === 'string' && options.id !== '' ? options.id : newSessionId(),
     createdAt: now,
-    ...cwd === undefined ? {} : { cwd },
+    ...(cwd === undefined ? {} : { cwd }),
     // A subagent's link to its parent is kept as *intent* here. It is only
     // honoured in createImportedSession, after checking the parent exists in
     // this profile; a raw id from another machine must never dangle.
@@ -202,7 +278,7 @@ export function planImport(parsed, options = {}) {
     isSeeded: false,
   }
 
-  const title = typeof options.title === 'string' && options.title !== '' ? options.title : parsed.title ?? ''
+  const title = typeof options.title === 'string' && options.title !== '' ? options.title : (parsed.title ?? '')
   const warnings = [...(parsed.warnings ?? [])]
   if (dropped.size > 0) {
     const summary = [...dropped].map(([type, count]) => `${type}×${count}`).join('、')
@@ -214,12 +290,12 @@ export function planImport(parsed, options = {}) {
 }
 
 /** Split Markdown into the header block and one entry per `## 回合` / `###` block. */
-function readMarkdownBlocks(text) {
+function readMarkdownBlocks(text: string): ParsedTurns {
   const lines = String(text ?? '').split(/\r?\n/u)
-  const turns = []
+  const turns: TurnDraft[] = []
   let title = ''
-  let current = null
-  let block = null
+  let current: TurnDraft | null = null
+  let block: BlockDraft | null = null
 
   for (const line of lines) {
     const titleMatch = /^#\s+(.+)$/u.exec(line)
@@ -240,7 +316,7 @@ function readMarkdownBlocks(text) {
         current = { index: turns.length + 1, blocks: [] }
         turns.push(current)
       }
-      block = { label: blockMatch[1].trim(), lines: [] }
+      block = { label: blockMatch[1].trim(), text: '', reasoning: '', lines: [] }
       current.blocks.push(block)
       continue
     }
@@ -256,7 +332,7 @@ function readMarkdownBlocks(text) {
 }
 
 /** Which speaker one `###` label belongs to. */
-function speakerOf(label) {
+function speakerOf(label: string): 'user' | 'injected' | 'assistant' | 'other' {
   if (label.startsWith('用户')) return 'user'
   if (label.startsWith('注入内容')) return 'injected'
   if (label.startsWith('助手')) return 'assistant'
@@ -277,7 +353,7 @@ const LOOSE_MODEL = /^\s*(?:\*\*)?(?:model|assistant|ai|bot|助手|模型)(?:\*\
 const LOOSE_THINK = /^\s*(?:\*\*)?(?:思维|思考|thinking|reasoning)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s?(.*)$/iu
 
 /** Whether a parsed turn list carries at least one real message. */
-function hasMessage(turns) {
+function hasMessage(turns: readonly TurnDraft[]): boolean {
   return turns.some((turn) => turn.blocks.some((entry) => entry.text !== '' && speakerOf(entry.label) !== 'other'))
 }
 
@@ -298,14 +374,14 @@ function hasMessage(turns) {
  * @param text - the pasted transcript.
  * @returns `{ title, turns }`, the same shape `readMarkdownBlocks` returns.
  */
-function readLooseTurns(text) {
+function readLooseTurns(text: string): ParsedTurns {
   const lines = String(text ?? '').split(/\r?\n/u)
-  const turns = []
-  let block = null
+  const turns: TurnDraft[] = []
+  let block: BlockDraft | null = null
   // Where plain continuation lines go: the current message, or the reasoning
   // block being collected for the next assistant message.
-  let sink = null
-  let reasoning = null
+  let sink: { lines: string[] } | null = null
+  let reasoning: { lines: string[] } | null = null
   let fence = ''
   for (const line of lines) {
     const fenceMatch = /^\s*(`{3,}|~{3,})/u.exec(line)
@@ -328,7 +404,7 @@ function readLooseTurns(text) {
       const match = user ?? model
       if (match !== null) {
         const isUser = user !== null
-        block = { label: isUser ? '用户' : '助手', lines: [], reasoning: '' }
+        block = { label: isUser ? '用户' : '助手', text: '', reasoning: '', lines: [] }
         if (!isUser && reasoning !== null) {
           block.reasoning = reasoning.lines.join('\n')
           reasoning = null
@@ -362,17 +438,19 @@ function readLooseTurns(text) {
  * @param options - `{ now? }`.
  * @returns `{ events, title, warnings, turns, messages }`.
  */
-export function eventsFromMarkdown(text, options = {}) {
+export function eventsFromMarkdown(text: string, options: { now?: number } = {}): EmittedEvents {
   // A Chatbox export is neither this plugin's Markdown nor a hand-written one,
   // so it is recognised first and its own structure decides the roles.
   const chatbox = readChatbox(text)
-  let parsed = chatbox
-  if (parsed === null) {
+  let parsed: DialogueDocument
+  if (chatbox === null) {
     // The strict reader knows this plugin's own export. A transcript pasted
     // from another chat tool is plain `user:` / `model:` and falls through to
     // the loose reader, which is only tried when the strict one found nothing.
     const strict = readMarkdownBlocks(text)
     parsed = hasMessage(strict.turns) ? strict : readLooseTurns(text)
+  } else {
+    parsed = chatbox
   }
   return emitFromTurns(parsed.turns, { now: options.now, title: parsed.title })
 }
@@ -388,7 +466,10 @@ export function eventsFromMarkdown(text, options = {}) {
  * @param options - `{ now?, title? }`.
  * @returns `{ events, title, warnings, turns, messages }`.
  */
-export function eventsFromDialogue(messages, options = {}) {
+export function eventsFromDialogue(
+  messages: readonly DialogueMessage[],
+  options: { now?: number; title?: string } = {},
+): EmittedEvents {
   const kept = (Array.isArray(messages) ? messages : []).filter(
     (message) =>
       message !== null &&
@@ -403,63 +484,79 @@ export function eventsFromDialogue(messages, options = {}) {
   })
 }
 
+/** Options for the turn emitter. */
+interface EmitOptions {
+  now?: number
+  title?: string
+  /** What to call a session the source never named. */
+  fallbackTitle?: string
+}
+
 /**
  * Emit one session's worth of events from parsed turns.
  *
  * @param turns - `[{ index, blocks: [{ label, text, reasoning }] }]`.
  * @param options - `{ now?, title? }`.
  */
-function emitFromTurns(turns, options = {}) {
+function emitFromTurns(turns: readonly (DialogueTurn | TurnDraft)[], options: EmitOptions = {}): EmittedEvents {
   const now = options.now ?? Date.now()
   const title = options.title ?? ''
   // What to call a session the source never named. An import keeps the old
   // wording; a composed dialogue is not "imported" from anywhere.
   const fallbackTitle = options.fallbackTitle ?? '导入的会话'
-  const events = []
-  const warnings = []
+  const events: SeedEvent[] = []
+  const warnings: string[] = []
   let messages = 0
   let turnNumber = 0
 
-  const push = (type, data, surfaceOp) => {
-    const event = { type, seq: events.length, time: now, data }
+  const push = (type: string, data: Record<string, any>, surfaceOp?: unknown): void => {
+    const event: SeedEvent = { type, seq: events.length, time: now, data }
     // Message-producing types are "surface-eligible" and the store refuses a
     // seed event without a marker: `Session.create` validates every one of
     // them. A synthesized turn is always an append at its own log position.
     if (surfaceOp !== undefined) event.surfaceOp = surfaceOp
     events.push(event)
   }
-  const userEvent = (body) => {
-    push('user/message', {
-      content: [{ type: 'text', text: body }],
-      source: { kind: 'user' },
-      role: 'user',
-      id: randomUUID(),
-    }, 'append')
+  const userEvent = (body: string): void => {
+    push(
+      'user/message',
+      {
+        content: [{ type: 'text', text: body }],
+        source: { kind: 'user' },
+        role: 'user',
+        id: randomUUID(),
+      },
+      'append',
+    )
     messages += 1
   }
-  const assistantEvent = (turn, step, body, reasoning = '') => {
-    const content = []
+  const assistantEvent = (turn: number, step: number, body: string, reasoning = ''): void => {
+    const content: any[] = []
     // Reasoning first: that is the order the model produced it in, and the
     // transcript renderer folds it above the answer.
     if (reasoning !== '') content.push({ type: 'reasoning', text: reasoning })
     content.push({ type: 'text', text: body })
-    push('assistant/message', {
-      turn,
-      step,
-      message: {
-        role: 'assistant',
-        content,
-        source: { kind: 'model', provider: 'dsh-chat-export', model: 'imported' },
-        id: randomUUID(),
+    push(
+      'assistant/message',
+      {
+        turn,
+        step,
+        message: {
+          role: 'assistant',
+          content,
+          source: { kind: 'model', provider: 'dsh-chat-export', model: 'imported' },
+          id: randomUUID(),
+        },
+        stream: [],
       },
-      stream: [],
-    }, 'append')
+      'append',
+    )
     messages += 1
   }
 
   for (const turn of turns) {
-    const steps = []
-    let pending = []
+    const steps: Array<{ users: string[]; assistant: string | null; reasoning: string }> = []
+    let pending: string[] = []
     for (const entry of turn.blocks) {
       const speaker = speakerOf(entry.label)
       if (entry.text === '') continue
@@ -475,7 +572,7 @@ function emitFromTurns(turns, options = {}) {
       steps.push({ users: pending, assistant: entry.text, reasoning: entry.reasoning ?? '' })
       pending = []
     }
-    if (pending.length > 0) steps.push({ users: pending, assistant: null })
+    if (pending.length > 0) steps.push({ users: pending, assistant: null, reasoning: '' })
     if (steps.length === 0) continue
 
     turnNumber += 1
@@ -489,11 +586,15 @@ function emitFromTurns(turns, options = {}) {
       // reopened. An empty head is deliberate: a resumed Agent replaces it with
       // the real prompt instead of appending one after the imported history.
       if (turnNumber === 1 && index === 0) {
-        push('system/message', {
-          turn: turnNumber,
-          step: stepNumber,
-          message: { role: 'system', content: [], source: { kind: 'system-prompt' }, id: randomUUID() },
-        }, 'append')
+        push(
+          'system/message',
+          {
+            turn: turnNumber,
+            step: stepNumber,
+            message: { role: 'system', content: [], source: { kind: 'system-prompt' }, id: randomUUID() },
+          },
+          'append',
+        )
       }
       for (const body of step.users) userEvent(body)
       if (step.assistant !== null) assistantEvent(turnNumber, stepNumber, step.assistant, step.reasoning)
@@ -515,6 +616,13 @@ function emitFromTurns(turns, options = {}) {
   return { events, title: resolved, warnings, turns: turnNumber, messages }
 }
 
+/** What `attachToWorkspace` reports. */
+export interface AttachResult {
+  attached: boolean
+  workspace?: string
+  reason?: string
+}
+
 /**
  * Put a created session into a workspace so the sidebar can see it.
  *
@@ -528,13 +636,13 @@ function emitFromTurns(turns, options = {}) {
  * @param header - the new session header.
  * @returns `{ attached, workspace?, reason? }`.
  */
-async function attachToWorkspace(ctx, header) {
-  const registry = ctx.get('workspaceRegistry')
+async function attachToWorkspace(ctx: HostContext, header: SessionHeader): Promise<AttachResult> {
+  const registry: any = ctx.get('workspaceRegistry')
   if (registry === undefined || typeof registry.list !== 'function') {
     return { attached: false, reason: '宿主没有挂载 workspaceRegistry，新会话不会出现在侧边栏' }
   }
 
-  let workspace
+  let workspace: any
   if (typeof header.cwd === 'string' && header.cwd !== '' && typeof registry.create === 'function') {
     try {
       workspace = await registry.create(header.cwd)
@@ -556,6 +664,22 @@ async function attachToWorkspace(ctx, header) {
   return { attached: true, workspace: workspace.path ?? String(workspace.id ?? '') }
 }
 
+/** What `createImportedSession` produces. */
+export interface CreatedSession {
+  sessionId: string | undefined
+  eventCount: number
+  attached: boolean
+  workspace?: string
+  warnings: string[]
+}
+
+/** Options for `createImportedSession`. */
+export interface CreateOptions {
+  signal?: AbortSignal
+  /** Attach the new session to a workspace; defaults to true. */
+  attach?: boolean
+}
+
 /**
  * Create a real session from a plan.
  *
@@ -569,9 +693,13 @@ async function attachToWorkspace(ctx, header) {
  * @param options - `{ signal?, attach? }`; `attach` defaults to true.
  * @returns `{ sessionId, eventCount, attached, workspace?, warnings }`.
  */
-export async function createImportedSession(ctx, plan, options = {}) {
-  const sessions = ctx.get('sessions')
-  const persistence = ctx.get('sessionPersistence')
+export async function createImportedSession(
+  ctx: HostContext,
+  plan: { header: SessionHeader; events: readonly SessionEvent[]; warnings?: readonly string[] },
+  options: CreateOptions = {},
+): Promise<CreatedSession> {
+  const sessions: any = ctx.get('sessions')
+  const persistence: any = ctx.get('sessionPersistence')
   if (sessions === undefined || typeof sessions.create !== 'function') {
     throw new ImportError('no-sessions', '宿主没有挂载 sessions 服务，无法新建会话', 503)
   }
@@ -585,15 +713,12 @@ export async function createImportedSession(ctx, plan, options = {}) {
   // Honour a recorded parent only when it resolves to a live session here.
   // Otherwise strip the link so the new session opens as an ordinary root
   // rather than referencing a parent that does not exist in this profile.
-  const plainMeta = {
+  const plainMeta: Record<string, any> = {
     createdAt: header.createdAt,
-    ...header.cwd === undefined ? {} : { cwd: header.cwd },
+    ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
   }
-  let meta = plainMeta
+  let meta: Record<string, any> = plainMeta
   let linked = false
-  // Honour a recorded parent only when it resolves to a live session here.
-  // Otherwise strip the link so the new session opens as an ordinary root
-  // rather than referencing a parent that does not exist in this profile.
   if (typeof header.parentSession === 'string' && header.parentSession !== '') {
     const parentId = findLocalParent(sessions, header.parentSession)
     if (parentId === undefined) {
@@ -601,14 +726,14 @@ export async function createImportedSession(ctx, plan, options = {}) {
     } else {
       meta = { ...plainMeta, parentSession: parentId }
       if (typeof header.origin === 'string' && header.origin !== '') meta.origin = header.origin
-      if (Number.isInteger(header.delegationDepth) && header.delegationDepth > 0) {
+      if (Number.isInteger(header.delegationDepth) && Number(header.delegationDepth) > 0) {
         meta.delegationDepth = header.delegationDepth
       }
       linked = true
     }
   }
 
-  let session
+  let session: any
   try {
     session = sessions.create(header.id, { seed: events, meta })
   } catch (error) {
@@ -620,10 +745,18 @@ export async function createImportedSession(ctx, plan, options = {}) {
       try {
         session = sessions.create(header.id, { seed: events, meta: plainMeta })
       } catch (second) {
-        throw new ImportError('rejected', `宿主拒绝了这份事件流：${second instanceof Error ? second.message : String(second)}`, 422)
+        throw new ImportError(
+          'rejected',
+          `宿主拒绝了这份事件流：${second instanceof Error ? second.message : String(second)}`,
+          422,
+        )
       }
     } else {
-      throw new ImportError('rejected', `宿主拒绝了这份事件流：${error instanceof Error ? error.message : String(error)}`, 422)
+      throw new ImportError(
+        'rejected',
+        `宿主拒绝了这份事件流：${error instanceof Error ? error.message : String(error)}`,
+        422,
+      )
     }
   }
 
@@ -634,13 +767,19 @@ export async function createImportedSession(ctx, plan, options = {}) {
     await handle.close()
   }
 
-  let attach = { attached: false }
+  let attach: AttachResult = { attached: false }
   if (options.attach !== false) {
     attach = await attachToWorkspace(ctx, header)
     if (attach.attached === false && attach.reason !== undefined) warnings.push(attach.reason)
   }
 
-  return { sessionId: header.id, eventCount: events.length, attached: attach.attached, workspace: attach.workspace, warnings }
+  return {
+    sessionId: header.id,
+    eventCount: events.length,
+    attached: attach.attached,
+    workspace: attach.workspace,
+    warnings,
+  }
 }
 
 /**
@@ -655,10 +794,10 @@ export async function createImportedSession(ctx, plan, options = {}) {
  * @param idMap - `Map<oldAttachmentId, newAttachmentId>`.
  * @returns the same `events` array.
  */
-export function rewriteAttachmentRefs(events, idMap) {
+export function rewriteAttachmentRefs<T extends readonly unknown[]>(events: T, idMap: Map<string, string>): T {
   if (idMap.size === 0) return events
-  const seen = new WeakSet()
-  const walk = (value) => {
+  const seen = new WeakSet<object>()
+  const walk = (value: any): void => {
     if (value === null || typeof value !== 'object') return
     if (seen.has(value)) return
     seen.add(value)
@@ -683,30 +822,46 @@ export function rewriteAttachmentRefs(events, idMap) {
  * @param manifest - the parsed `assets.json` array.
  * @returns `{ idMap, imported, skipped }`.
  */
-export async function importZipAssets(ctx, entries, manifest) {
-  const store = ctx.get('attachments')
-  const idMap = new Map()
+export async function importZipAssets(
+  ctx: HostContext,
+  entries: Map<string, Buffer>,
+  manifest: unknown,
+): Promise<{ idMap: Map<string, string>; imported: number; skipped: number }> {
+  const store: any = ctx.get('attachments')
+  const idMap = new Map<string, string>()
   let imported = 0
   let skipped = 0
   for (const item of Array.isArray(manifest) ? manifest : []) {
     if (item === null || typeof item !== 'object') continue
     const bytes = entries.get(String(item.path ?? ''))
-    if (bytes === undefined) { skipped += 1; continue }
+    if (bytes === undefined) {
+      skipped += 1
+      continue
+    }
     const mediaType = typeof item.mediaType === 'string' ? item.mediaType : ''
     const name = typeof item.name === 'string' && item.name !== '' ? item.name : undefined
     // Mirror the store's own image/file decision: its advertised media types win,
     // otherwise the declared type family is the only signal.
-    const imageTypes = store && store.imageLimits && Array.isArray(store.imageLimits.mediaTypes) ? store.imageLimits.mediaTypes : null
-    const asImage = mediaType !== '' && typeof store?.saveImage === 'function' &&
+    const imageTypes: string[] | null =
+      store && store.imageLimits && Array.isArray(store.imageLimits.mediaTypes) ? store.imageLimits.mediaTypes : null
+    const asImage =
+      mediaType !== '' &&
+      typeof store?.saveImage === 'function' &&
       (imageTypes === null ? mediaType.startsWith('image/') : imageTypes.includes(mediaType))
     try {
-      let ref
+      let ref: any
       if (asImage) {
         ref = await store.saveImage(name === undefined ? { data: bytes, mediaType } : { data: bytes, mediaType, name })
       } else if (typeof store?.saveFile === 'function') {
         ref = await store.saveFile(name === undefined ? { data: bytes } : { data: bytes, name })
       }
-      if (ref !== undefined && ref !== null && typeof ref.attachmentId === 'string' && typeof item.attachmentId === 'string' && item.attachmentId !== '') {
+      if (
+        ref !== undefined &&
+        ref !== null &&
+        typeof ref.attachmentId === 'string' &&
+        typeof item.attachmentId === 'string' &&
+        item.attachmentId !== ''
+      ) {
         idMap.set(item.attachmentId, ref.attachmentId)
         imported += 1
       } else {

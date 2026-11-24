@@ -17,9 +17,10 @@
 // with an error instead of entering the history.
 
 import { createHash } from 'node:crypto'
+import type { AttachmentRef, SeedEvent, SessionHeader } from './types.js'
 
 /** Image types the DeepSeek export can carry, by extension. */
-const IMAGE_TYPES = new Map([
+const IMAGE_TYPES = new Map<string, string>([
   ['png', 'image/png'],
   ['jpg', 'image/jpeg'],
   ['jpeg', 'image/jpeg'],
@@ -27,14 +28,67 @@ const IMAGE_TYPES = new Map([
   ['gif', 'image/gif'],
 ])
 
+/** One `FILE` entry of a conversation branch. */
+export interface DeepseekFileEntry {
+  id: string
+  name: string
+  size: number
+  mediaType: string | undefined
+  exportPath: string | undefined
+  isImage: boolean
+}
+
+/** One row of `chat_session_index.json`. */
+export interface DeepseekIndexRow {
+  id: string
+  updatedAt: number
+}
+
+/** One conversation file, as the archive carries it. */
+export interface DeepseekSessionFile {
+  id?: string
+  title?: string
+  current_message_id?: string | null
+  messages: any[]
+  [key: string]: unknown
+}
+
+/** The archive's index and conversation files. */
+export interface DeepseekExport {
+  version: number
+  index: any[]
+  sessions: Map<string, DeepseekSessionFile>
+}
+
+/** How one conversation is converted into seed events. */
+export interface ConvertOptions {
+  /** Id generator; defaults to `crypto.randomUUID`. */
+  createId?: () => string
+  /** Recorded title, when the caller has a better one. */
+  title?: string
+  /** Reference time for the events; defaults to the export's own stamps. */
+  now?: number
+  /** Images the host already stored, keyed by the export's file id. */
+  images?: Map<string, AttachmentRef>
+}
+
+/** One conversation converted into the seed this plugin's importer replays. */
+export interface ConvertedSession {
+  header: SessionHeader
+  events: SeedEvent[]
+  title: string
+  warnings: string[]
+  turns: number
+}
+
 /** The media type of an exported file, or undefined when it is not an image. */
-export function mediaTypeOf(name) {
+export function mediaTypeOf(name: string | undefined): string | undefined {
   const match = /\.([a-z0-9]+)$/iu.exec(String(name ?? ''))
   return match === null ? undefined : IMAGE_TYPES.get(match[1].toLowerCase())
 }
 
 /** The leaf of an exported file name, without control characters. */
-export function fileDisplayName(name) {
+export function fileDisplayName(name: string | undefined): string {
   const text = String(name ?? '')
   const leaf = text.slice(Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\')) + 1)
   const clean = leaf.replace(/[\u0000-\u001f\u007f]/gu, '').trim()
@@ -46,7 +100,7 @@ export function fileDisplayName(name) {
  * the attachment store refused. The id is deterministic in the export's file
  * id, so re-importing the same archive yields the same reference.
  */
-export function syntheticFileRef(file) {
+export function syntheticFileRef(file: any): AttachmentRef {
   const digest = createHash('sha256').update(`deepseek-chat-export:${String(file?.id ?? '')}`).digest('hex')
   return {
     attachmentId: `sha256:${digest}`,
@@ -62,8 +116,8 @@ export function syntheticFileRef(file) {
  * @param file - one conversation file.
  * @returns `[{ id, name, size, mediaType, exportPath, isImage }]`.
  */
-export function fileEntriesOf(file) {
-  const out = []
+export function fileEntriesOf(file: any): DeepseekFileEntry[] {
+  const out: DeepseekFileEntry[] = []
   for (const message of selectBranch(file)) {
     for (const fragment of message.fragments ?? []) {
       if (fragment?.type !== 'FILE') continue
@@ -91,7 +145,7 @@ export const DEEPSEEK_EXPORT_VERSION = 3
 const MODEL_SOURCE = { kind: 'model', provider: 'deepseek-chat-export', model: 'deepseek-chat-export' }
 
 /** Statuses that end a reply unfinished, mapped to a stable code. */
-const UNFINISHED = new Map([
+const UNFINISHED = new Map<string, string>([
   ['FAILED', 'DEEPSEEK_EXPORT_FAILED'],
   ['TIMEOUT', 'DEEPSEEK_EXPORT_TIMEOUT'],
   ['CONTEXT_LENGTH_EXCEEDED', 'DEEPSEEK_EXPORT_CONTEXT_LENGTH_EXCEEDED'],
@@ -100,7 +154,7 @@ const UNFINISHED = new Map([
 ])
 
 /** Whether a ZIP is a DeepSeek export rather than one of this plugin's bundles. */
-export function looksLikeDeepseekExport(entries) {
+export function looksLikeDeepseekExport(entries: Map<string, Buffer>): boolean {
   const manifest = entries.get('manifest.json')
   if (manifest === undefined) return false
   try {
@@ -111,7 +165,7 @@ export function looksLikeDeepseekExport(entries) {
 }
 
 /** Parse an export timestamp into epoch milliseconds. */
-function timeOf(value) {
+function timeOf(value: unknown): number | undefined {
   const time = Date.parse(String(value ?? ''))
   return Number.isSafeInteger(time) && time >= 0 ? time : undefined
 }
@@ -123,10 +177,10 @@ function timeOf(value) {
  * @returns `{ version, index, sessions }` where `sessions` maps id to file.
  * @throws when the manifest is missing or the version is not 3.
  */
-export function readDeepseekExport(entries) {
+export function readDeepseekExport(entries: Map<string, Buffer>): DeepseekExport {
   const manifestText = entries.get('manifest.json')
   if (manifestText === undefined) throw new Error('missing-manifest')
-  let version
+  let version: unknown
   try {
     version = JSON.parse(manifestText.toString('utf8'))?.export_format_version
   } catch {
@@ -136,7 +190,7 @@ export function readDeepseekExport(entries) {
 
   const indexText = entries.get('chat_session_index.json')
   if (indexText === undefined) throw new Error('missing-index')
-  let index
+  let index: unknown
   try {
     index = JSON.parse(indexText.toString('utf8'))
   } catch {
@@ -144,19 +198,19 @@ export function readDeepseekExport(entries) {
   }
   if (!Array.isArray(index)) throw new Error('missing-index')
 
-  const sessions = new Map()
+  const sessions = new Map<string, DeepseekSessionFile>()
   for (const [name, bytes] of entries) {
     const match = /^chat_sessions\/(.+)\.json$/u.exec(name)
     if (match === null) continue
     try {
-      const file = JSON.parse(bytes.toString('utf8'))
+      const file: any = JSON.parse(bytes.toString('utf8'))
       if (file !== null && typeof file === 'object' && Array.isArray(file.messages)) sessions.set(match[1], file)
     } catch {
       // A conversation file that does not parse is skipped, not fatal: the
       // index still names the others.
     }
   }
-  return { version, index, sessions }
+  return { version: DEEPSEEK_EXPORT_VERSION, index, sessions }
 }
 
 /**
@@ -168,10 +222,10 @@ export function readDeepseekExport(entries) {
  * @param index - the parsed `chat_session_index.json`.
  * @returns `[{ id, updatedAt }]`, newest first.
  */
-export function rankSessions(index) {
+export function rankSessions(index: unknown): DeepseekIndexRow[] {
   return (Array.isArray(index) ? index : [])
-    .filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
-    .map((row) => ({ id: row.id, updatedAt: timeOf(row.updated_at) ?? timeOf(row.inserted_at) ?? 0 }))
+    .filter((row: any) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
+    .map((row: any) => ({ id: row.id as string, updatedAt: timeOf(row.updated_at) ?? timeOf(row.inserted_at) ?? 0 }))
     .sort((left, right) => right.updatedAt - left.updatedAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
 }
 
@@ -184,9 +238,9 @@ export function rankSessions(index) {
  * @param file - one conversation file.
  * @returns messages from root to the selected one.
  */
-export function selectBranch(file) {
-  const byId = new Map()
-  let newest
+export function selectBranch(file: any): any[] {
+  const byId = new Map<string, any>()
+  let newest: any
   for (const message of file.messages) {
     if (byId.has(message.id)) throw new Error(`duplicate message id ${message.id}`)
     byId.set(message.id, message)
@@ -195,7 +249,7 @@ export function selectBranch(file) {
   if (newest === undefined) throw new Error('conversation has no messages')
   const current = file.current_message_id
   const selected = current === null || current === undefined ? undefined : byId.get(current)
-  const chain = []
+  const chain: any[] = []
   let message = selected ?? newest
   for (;;) {
     if (chain.length === byId.size) throw new Error(`message ${message.id} is part of a parent cycle`)
@@ -208,13 +262,13 @@ export function selectBranch(file) {
 }
 
 /** The text of one fragment, or '' when it carries none. */
-function fragmentText(fragment) {
+function fragmentText(fragment: any): string {
   return typeof fragment?.content === 'string' ? fragment.content : ''
 }
 
 /** `[title](url)` lines of one `READ_LINK` record. */
-function linkLines(results) {
-  const lines = []
+function linkLines(results: unknown): string | undefined {
+  const lines: string[] = []
   for (const result of Array.isArray(results) ? results : []) {
     const url = typeof result?.url === 'string' && result.url.trim() !== '' ? result.url : undefined
     const title = typeof result?.title === 'string' && result.title.trim() !== '' ? result.title : undefined
@@ -224,6 +278,22 @@ function linkLines(results) {
   return lines.length === 0 ? undefined : lines.join('\n')
 }
 
+/** One tool call inside a reply step. */
+interface ReplyCall {
+  id: string
+  name: string
+  arguments: string
+  result: string
+  isError: boolean
+}
+
+/** One reply step: its content blocks and the calls it made. */
+interface ReplyStep {
+  content: any[]
+  calls: ReplyCall[]
+  stage: unknown
+}
+
 /**
  * Turn one conversation into the seed events this plugin's importer replays.
  *
@@ -231,28 +301,28 @@ function linkLines(results) {
  * @param options - `{ createId, now?, title? }`.
  * @returns `{ header, events, title, warnings }`, ready for `planImport`.
  */
-export function convertDeepseekSession(file, options = {}) {
-  const createId = options.createId ?? (() => crypto.randomUUID())
+export function convertDeepseekSession(file: any, options: ConvertOptions = {}): ConvertedSession {
+  const createId = options.createId ?? ((): string => crypto.randomUUID())
   const chain = selectBranch(file)
-  const events = []
-  const warnings = []
+  const events: SeedEvent[] = []
+  const warnings: string[] = []
   let time = 0
 
-  const push = (type, data, surfaceOp) => {
-    const event = { type, seq: events.length, time, data }
+  const push = (type: string, data: Record<string, any>, surfaceOp?: unknown): void => {
+    const event: SeedEvent = { type, seq: events.length, time, data }
     if (surfaceOp !== undefined) event.surfaceOp = surfaceOp
     events.push(event)
   }
-  const at = (value) => {
+  const at = (value: number): void => {
     time = Math.max(time, value)
   }
   // Images the host already stored, keyed by the export's file id. Anything
   // else becomes a card with no bytes, which is what the export itself holds
   // for a non-image: a name and a declared size.
-  const images = options.images ?? new Map()
-  const userMessage = (message) => {
-    const texts = []
-    const blocks = []
+  const images = options.images ?? new Map<string, AttachmentRef>()
+  const userMessage = (message: any): Record<string, any> => {
+    const texts: string[] = []
+    const blocks: any[] = []
     for (const fragment of message.fragments ?? []) {
       if (fragment?.type === 'REQUEST') texts.push(fragmentText(fragment))
       else if (fragment?.type === 'FILE') {
@@ -267,11 +337,12 @@ export function convertDeepseekSession(file, options = {}) {
       }
     }
     const body = texts.filter((line) => line !== '').join('\n')
-    const content = body.trim().length > 0
-      ? [...blocks, { type: 'text', text: body }]
-      : blocks.length > 0
-        ? blocks
-        : [{ type: 'text', text: '' }]
+    const content =
+      body.trim().length > 0
+        ? [...blocks, { type: 'text', text: body }]
+        : blocks.length > 0
+          ? blocks
+          : [{ type: 'text', text: '' }]
     return {
       content,
       source: { kind: 'user' },
@@ -282,19 +353,19 @@ export function convertDeepseekSession(file, options = {}) {
 
   // One reply becomes one or more steps: text and reasoning accumulate, a
   // stage change or text after a tool call starts a new step.
-  const replySteps = (reply) => {
-    const steps = []
-    let current = { content: [], calls: [], stage: null }
-    const flush = () => {
+  const replySteps = (reply: any): ReplyStep[] => {
+    const steps: ReplyStep[] = []
+    let current: ReplyStep = { content: [], calls: [], stage: null }
+    const flush = (): void => {
       if (current.content.length === 0 && current.calls.length === 0) return
       steps.push(current)
       current = { content: [], calls: [], stage: null }
     }
-    const appendContent = (block) => {
+    const appendContent = (block: any): void => {
       if (current.calls.length > 0) flush()
       current.content.push(block)
     }
-    const appendCall = (call, stage) => {
+    const appendCall = (call: ReplyCall, stage: unknown): void => {
       if (stage !== null) {
         if (current.stage !== null && stage !== current.stage) flush()
         current.stage = stage
@@ -312,28 +383,36 @@ export function convertDeepseekSession(file, options = {}) {
           break
         case 'TOOL_SEARCH': {
           if (fragment.status === 'WIP') break
-          const queries = (Array.isArray(fragment.queries) ? fragment.queries : []).filter((query) => String(query).trim() !== '')
+          const queries = (Array.isArray(fragment.queries) ? fragment.queries : []).filter(
+            (query: unknown) => String(query).trim() !== '',
+          )
           if (fragment.status === 'FAILED') {
-            appendCall({
-              id: createId(),
-              name: 'web_search',
-              arguments: JSON.stringify({ queries }),
-              result: 'Error: the export records this search as failed.',
-              isError: true,
-            }, fragment.stage_id ?? null)
+            appendCall(
+              {
+                id: createId(),
+                name: 'web_search',
+                arguments: JSON.stringify({ queries }),
+                result: 'Error: the export records this search as failed.',
+                isError: true,
+              },
+              fragment.stage_id ?? null,
+            )
             break
           }
           if (queries.length === 0) break
           const hits = (Array.isArray(fragment.results) ? fragment.results : [])
-            .map((hit) => `- [${hit?.title ?? hit?.url ?? ''}](${hit?.url ?? ''})${hit?.snippet ? ` — ${hit.snippet}` : ''}`)
+            .map((hit: any) => `- [${hit?.title ?? hit?.url ?? ''}](${hit?.url ?? ''})${hit?.snippet ? ` — ${hit.snippet}` : ''}`)
             .join('\n')
-          appendCall({
-            id: createId(),
-            name: 'web_search',
-            arguments: JSON.stringify({ queries }),
-            result: hits === '' ? 'No results were recorded.' : hits,
-            isError: false,
-          }, fragment.stage_id ?? null)
+          appendCall(
+            {
+              id: createId(),
+              name: 'web_search',
+              arguments: JSON.stringify({ queries }),
+              result: hits === '' ? 'No results were recorded.' : hits,
+              isError: false,
+            },
+            fragment.stage_id ?? null,
+          )
           break
         }
         case 'TOOL_OPEN': {
@@ -341,15 +420,18 @@ export function convertDeepseekSession(file, options = {}) {
           if (fragment.status === 'WIP' || url === undefined) break
           const ok = fragment.status === 'FINISHED'
           const title = typeof fragment.title === 'string' && fragment.title.trim() !== '' ? fragment.title : undefined
-          appendCall({
-            id: createId(),
-            name: 'web_fetch',
-            arguments: JSON.stringify({ url }),
-            result: ok
-              ? `${title === undefined ? url : `${title}\n\n${url}`}\n\nThe page content is not included in the DeepSeek chat export.`
-              : 'Error: the page could not be opened.',
-            isError: !ok,
-          }, fragment.stage_id ?? null)
+          appendCall(
+            {
+              id: createId(),
+              name: 'web_fetch',
+              arguments: JSON.stringify({ url }),
+              result: ok
+                ? `${title === undefined ? url : `${title}\n\n${url}`}\n\nThe page content is not included in the DeepSeek chat export.`
+                : 'Error: the page could not be opened.',
+              isError: !ok,
+            },
+            fragment.stage_id ?? null,
+          )
           break
         }
         case 'READ_LINK': {
@@ -390,27 +472,40 @@ export function convertDeepseekSession(file, options = {}) {
     // See `emitFromTurns`: the first surface node has to be a protected system
     // head or the store refuses to load the log it just wrote.
     if (turn === 1) {
-      push('system/message', {
-        turn,
-        step: 1,
-        message: { role: 'system', content: [], source: { kind: 'system-prompt' }, id: createId() },
-      }, 'append')
+      push(
+        'system/message',
+        {
+          turn,
+          step: 1,
+          message: { role: 'system', content: [], source: { kind: 'system-prompt' }, id: createId() },
+        },
+        'append',
+      )
     }
     push('user/message', userMessage(user), 'append')
 
     if (reply === undefined) {
       push('step/end', { turn, step: 1 })
-      push('turn/end', { turn, reason: { kind: 'error', error: { code: 'DEEPSEEK_EXPORT_NO_REPLY', message: 'The export contains no reply to this message.' } } })
+      push('turn/end', {
+        turn,
+        reason: {
+          kind: 'error',
+          error: { code: 'DEEPSEEK_EXPORT_NO_REPLY', message: 'The export contains no reply to this message.' },
+        },
+      })
       continue
     }
 
     at(timeOf(reply.inserted_at) ?? time)
     const steps = replySteps(reply)
     if (reply.status !== 'FINISHED' || steps.length === 0) {
-      const code = UNFINISHED.get(reply.status) ?? (reply.status !== 'FINISHED' ? 'DEEPSEEK_EXPORT_UNFINISHED_REPLY' : 'DEEPSEEK_EXPORT_EMPTY_REPLY')
-      const message = reply.status !== 'FINISHED'
-        ? `The original reply ended with status ${JSON.stringify(reply.status)} and is excluded from the model context.`
-        : 'The original reply has no importable content.'
+      const code =
+        UNFINISHED.get(reply.status) ??
+        (reply.status !== 'FINISHED' ? 'DEEPSEEK_EXPORT_UNFINISHED_REPLY' : 'DEEPSEEK_EXPORT_EMPTY_REPLY')
+      const message =
+        reply.status !== 'FINISHED'
+          ? `The original reply ended with status ${JSON.stringify(reply.status)} and is excluded from the model context.`
+          : 'The original reply has no importable content.'
       push('step/end', { turn, step: 1 })
       push('turn/end', { turn, reason: { kind: 'error', error: { code, message } } })
       continue
@@ -419,35 +514,46 @@ export function convertDeepseekSession(file, options = {}) {
     steps.forEach((step, position) => {
       const stepNumber = position + 1
       if (position > 0) push('step/start', { turn, step: stepNumber })
-      push('assistant/message', {
-        turn,
-        step: stepNumber,
-        message: {
-          role: 'assistant',
-          content: [...step.content, ...step.calls.map((call) => ({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments }))],
-          source: MODEL_SOURCE,
-          id: createId(),
+      push(
+        'assistant/message',
+        {
+          turn,
+          step: stepNumber,
+          message: {
+            role: 'assistant',
+            content: [
+              ...step.content,
+              ...step.calls.map((call) => ({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments })),
+            ],
+            source: MODEL_SOURCE,
+            id: createId(),
+          },
+          stream: [],
         },
-        stream: [],
-      }, 'append')
+        'append',
+      )
       const callSeqs = step.calls.map((call) => {
         push('tool/call', { turn, step: stepNumber, callId: call.id, name: call.name, arguments: call.arguments })
         return events.length - 1
       })
       step.calls.forEach((call, callIndex) => {
-        push('tool/result', {
-          turn,
-          step: stepNumber,
-          message: {
-            role: 'tool',
-            content: [{ type: 'text', text: call.result }],
-            isError: call.isError,
-            source: { kind: 'tool', callId: call.id },
-            toolCallId: call.id,
-            id: createId(),
+        push(
+          'tool/result',
+          {
+            turn,
+            step: stepNumber,
+            message: {
+              role: 'tool',
+              content: [{ type: 'text', text: call.result }],
+              isError: call.isError,
+              source: { kind: 'tool', callId: call.id },
+              toolCallId: call.id,
+              id: createId(),
+            },
           },
-        }, 'append')
-        events[events.length - 1].sourceEventSeqs = [callSeqs[callIndex]]
+          'append',
+        )
+        events[events.length - 1].sourceEventSeqs = [callSeqs[callIndex] as number]
       })
       if (position < steps.length - 1) push('step/end', { turn, step: stepNumber })
     })
@@ -462,7 +568,7 @@ export function convertDeepseekSession(file, options = {}) {
   const rawTitle = typeof file.title === 'string' ? file.title.trim() : ''
   const title = rawTitle === '' ? (options.title ?? '') : rawTitle
   return {
-    header: { id: createId(), createdAt: events[0].time, cwd: undefined },
+    header: { id: createId(), createdAt: events[0]?.time, cwd: undefined },
     events,
     title,
     warnings,

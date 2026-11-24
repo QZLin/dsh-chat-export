@@ -24,7 +24,7 @@ describe('defaultOptions', () => {
     expect(options.tools).toBe(false)
     expect(options.injected).toBe(false)
     expect(options.scope).toBe('full')
-    expect(options.format).toBe('md')
+    expect(options.format).toBe('txt')
   })
 
   it('returns a fresh object each time', () => {
@@ -113,7 +113,7 @@ describe('parseCommandInput', () => {
 
   it('rejects an unknown format', () => {
     const parsed = parseCommandInput('pdf')
-    expect(parsed.options.format).toBe('md')
+    expect(parsed.options.format).toBe('txt')
     expect(parsed.errors[0]).toMatch(/unknown format/)
   })
 
@@ -183,13 +183,55 @@ describe('optionsFromQuery', () => {
     expect(optionsFromQuery(new URLSearchParams('format=pdf')).errors).toHaveLength(1)
   })
 
-  it('round-trips through optionsToQuery without losing anything', () => {
-    const original = { ...defaultOptions(), format: 'zip', thinking: true, scope: 'surface', toolResultLimit: 250 }
-    const query = optionsToQuery(original, '/tmp/exports')
-    const parsed = optionsFromQuery(query)
+  it('round-trips every option through the query without losing any', () => {
+    // Flipped on purpose: a key `optionsFromQuery` forgot to read would come
+    // back at its default here, which is how a dead switch gets caught.
+    const base = defaultOptions()
+    const flipped = {
+      ...base,
+      format: 'zip',
+      userInput: !base.userInput,
+      modelOutput: !base.modelOutput,
+      thinking: !base.thinking,
+      tools: !base.tools,
+      system: !base.system,
+      injected: !base.injected,
+      timestamps: !base.timestamps,
+      usage: !base.usage,
+      subagents: !base.subagents,
+      withLog: !base.withLog,
+      scope: 'surface',
+      images: 'none',
+      toolResultLimit: 250,
+    }
+    expect(flipped).not.toEqual(base)
+    const parsed = optionsFromQuery(optionsToQuery(flipped, '/tmp/exports'))
     expect(parsed.errors).toEqual([])
-    expect(parsed.options).toEqual(original)
+    expect(parsed.options).toEqual(flipped)
     expect(parsed.save).toBe('/tmp/exports')
+  })
+
+  it('reads every switch the dialog renders', () => {
+    // The dialog sends its whole form, so a switch with no `readBool` behind it
+    // is a control that looks live and changes nothing - which is exactly what
+    // user input / model output / subagents used to do.
+    const query = new URLSearchParams(
+      'userInput=0&modelOutput=0&thinking=0&tools=1&system=0&injected=1&timestamps=1&usage=1&subagents=0&withLog=1',
+    )
+    const { options, errors } = optionsFromQuery(query)
+    expect(errors).toEqual([])
+    expect(options).toMatchObject({
+      userInput: false,
+      modelOutput: false,
+      thinking: false,
+      tools: true,
+      system: false,
+      injected: true,
+      timestamps: true,
+      usage: true,
+      subagents: false,
+      withLog: true,
+    })
   })
 
   it('omits values left at their default', () => {

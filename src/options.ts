@@ -1,7 +1,7 @@
 // dsh-chat-export - export options, command grammar, and filenames.
 //
 // Everything in this module is a pure function over plain values, so the whole
-// option surface (defaults, `/export-md` parsing, query-parameter decoding,
+// option surface (defaults, `/export-chat` parsing, query-parameter decoding,
 // filename slugs) is unit-testable without a DSH host or a browser.
 
 /** Plugin id shared by the host and browser halves. */
@@ -11,19 +11,73 @@ export const PLUGIN_ID = 'dsh-chat-export'
 export const API_PREFIX = '/api/dsh-chat-export'
 
 /** Accepted output formats. `log` is the machine-readable sidecar. */
-export const FORMATS = ['md', 'html', 'zip', 'txt', 'log']
+export const FORMATS: readonly Format[] = ['md', 'html', 'zip', 'txt', 'log']
 
 /** Accepted image strategies. */
-export const IMAGE_MODES = ['auto', 'embed', 'assets', 'none']
+export const IMAGE_MODES: readonly ImageMode[] = ['auto', 'embed', 'assets', 'none']
 
 /** Accepted transcript scopes. */
-export const SCOPES = ['full', 'surface']
+export const SCOPES: readonly Scope[] = ['full', 'surface']
 
 /** Upper bound for one tool result body, in characters. */
 export const DEFAULT_TOOL_RESULT_LIMIT = 4000
 
-/** User-message source kinds that count as a human prompt. */
-const HUMAN_SOURCE_KINDS = new Set(['user', undefined, null])
+/** One artifact this plugin can produce. */
+export type Format = 'md' | 'html' | 'zip' | 'txt' | 'log'
+
+/** Where a document puts its images. `auto` resolves per format. */
+export type ImageMode = 'auto' | 'embed' | 'assets' | 'none'
+
+/** How much of the log to read: everything, or only the live model context. */
+export type Scope = 'full' | 'surface'
+
+/** Every option one export runs with. */
+export interface ExportOptions {
+  format: Format
+  userInput: boolean
+  modelOutput: boolean
+  thinking: boolean
+  tools: boolean
+  system: boolean
+  injected: boolean
+  timestamps: boolean
+  usage: boolean
+  scope: Scope
+  images: ImageMode
+  toolResultLimit: number
+  subagents: boolean
+  withLog: boolean
+}
+
+/** A parsed command line or query string. */
+export interface ExportRequest {
+  options: ExportOptions
+  /** Directory to write into, `''` for the default one, `null` to download. */
+  save: string | null
+  /** Human-readable problems; empty when the input was accepted. */
+  errors: string[]
+}
+
+/** The boolean option keys a flag can name. */
+type BooleanKey =
+  | 'userInput'
+  | 'modelOutput'
+  | 'thinking'
+  | 'tools'
+  | 'system'
+  | 'injected'
+  | 'timestamps'
+  | 'usage'
+  | 'withLog'
+  | 'subagents'
+
+/** The value option keys a `key=value` flag can name. */
+type ValueKey = 'images' | 'scope' | 'toolResultLimit'
+
+/** The subset of `URLSearchParams` this module reads. */
+export interface QueryReader {
+  get(name: string): string | null
+}
 
 /**
  * Default export options.
@@ -35,9 +89,12 @@ const HUMAN_SOURCE_KINDS = new Set(['user', undefined, null])
  * else.
  * @returns a fresh mutable options object.
  */
-export function defaultOptions() {
+export function defaultOptions(): ExportOptions {
   return {
-    format: 'md',
+    // Plain text is the default: a `.txt` opens anywhere, needs no renderer,
+    // and carries the structure itself (rules and indentation), so a bare
+    // export is readable on any machine without asking a question first.
+    format: 'txt',
     // The default export is the conversation itself, and these four are it:
     // what the user said, what the model said, what it thought, and what the
     // system told it. Tool calls are the loudest part of a log and the least
@@ -67,7 +124,7 @@ export function defaultOptions() {
 }
 
 /** Flag spellings accepted on the command line, mapped to their option key. */
-const BOOLEAN_FLAGS = {
+const BOOLEAN_FLAGS: Readonly<Record<string, BooleanKey>> = {
   input: 'userInput',
   output: 'modelOutput',
   thinking: 'thinking',
@@ -81,7 +138,7 @@ const BOOLEAN_FLAGS = {
 }
 
 /** Value flags accepted on the command line. */
-const VALUE_FLAGS = {
+const VALUE_FLAGS: Readonly<Record<string, ValueKey>> = {
   images: 'images',
   scope: 'scope',
   limit: 'toolResultLimit',
@@ -92,10 +149,10 @@ const VALUE_FLAGS = {
  * @param input - raw text after the command name.
  * @returns the token list with quotes removed.
  */
-export function tokenize(input) {
-  const tokens = []
+export function tokenize(input: string | undefined): string[] {
+  const tokens: string[] = []
   let current = ''
-  let quote = null
+  let quote: string | null = null
   let started = false
   for (const char of String(input ?? '')) {
     if (quote !== null) {
@@ -121,17 +178,17 @@ export function tokenize(input) {
 }
 
 /** Turn one format token into its canonical form, or undefined when unknown. */
-function normalizeFormat(token) {
+function normalizeFormat(token: string): Format | undefined {
   const value = String(token).toLowerCase()
   if (value === 'markdown' || value === 'mdown' || value === 'mkd') return 'md'
   if (value === 'text' || value === 'plain') return 'txt'
   // The sidecar is one JSON object per line, so both spellings are accepted.
   if (value === 'jsonl' || value === 'json') return 'log'
-  return FORMATS.includes(value) ? value : undefined
+  return FORMATS.includes(value as Format) ? (value as Format) : undefined
 }
 
 /**
- * Parse the free-form text that follows `/export-md`.
+ * Parse the free-form text that follows `/export-chat`.
  *
  * The command registry has no argument schema (its only structured field is a
  * free-form `input.hint`), so the grammar lives here: one optional positional
@@ -140,10 +197,10 @@ function normalizeFormat(token) {
  * @param rawInput - exact text after the command name, including its separator space.
  * @returns `{ options, save, errors }`; `errors` is empty when the line was accepted.
  */
-export function parseCommandInput(rawInput) {
+export function parseCommandInput(rawInput: string | undefined): ExportRequest {
   const options = defaultOptions()
-  const errors = []
-  let save = null
+  const errors: string[] = []
+  let save: string | null = null
 
   for (const token of tokenize(rawInput)) {
     if (token.startsWith('--')) {
@@ -201,15 +258,19 @@ export function parseCommandInput(rawInput) {
           options.toolResultLimit = Math.floor(limit)
           continue
         }
-        if (valueKey === 'images' && !IMAGE_MODES.includes(rawValue)) {
-          errors.push(`--images must be one of ${IMAGE_MODES.join(', ')}`)
+        if (valueKey === 'images') {
+          if (!IMAGE_MODES.includes(rawValue as ImageMode)) {
+            errors.push(`--images must be one of ${IMAGE_MODES.join(', ')}`)
+            continue
+          }
+          options.images = rawValue as ImageMode
           continue
         }
-        if (valueKey === 'scope' && !SCOPES.includes(rawValue)) {
+        if (!SCOPES.includes(rawValue as Scope)) {
           errors.push(`--scope must be one of ${SCOPES.join(', ')}`)
           continue
         }
-        options[valueKey] = rawValue
+        options.scope = rawValue as Scope
         continue
       }
       errors.push(`unknown option --${rawName}`)
@@ -228,7 +289,7 @@ export function parseCommandInput(rawInput) {
 }
 
 /** A representative value used in a flag error message. */
-function exampleValueFor(name) {
+function exampleValueFor(name: string): string {
   if (name === 'images') return 'embed'
   if (name === 'scope') return 'surface'
   if (name === 'limit') return '2000'
@@ -249,12 +310,12 @@ export const COMMAND_HINT =
  * @param searchParams - `URLSearchParams` (or anything with `get`).
  * @returns `{ options, save, errors }`.
  */
-export function optionsFromQuery(searchParams) {
+export function optionsFromQuery(searchParams: QueryReader): ExportRequest {
   const options = defaultOptions()
-  const errors = []
-  let save = null
+  const errors: string[] = []
+  let save: string | null = null
 
-  const readBool = (key, target) => {
+  const readBool = (key: string, target: BooleanKey): void => {
     const raw = searchParams.get(key)
     if (raw === null) return
     if (raw === '1' || raw === 'true') options[target] = true
@@ -269,23 +330,29 @@ export function optionsFromQuery(searchParams) {
     else options.format = format
   }
 
+  // Every boolean the dialog offers has to be read here, not just the ones a
+  // command line can spell with a flag: the dialog sends its whole form, and a
+  // key that is silently dropped would leave a visible switch doing nothing.
+  readBool('userInput', 'userInput')
+  readBool('modelOutput', 'modelOutput')
   readBool('thinking', 'thinking')
   readBool('tools', 'tools')
   readBool('system', 'system')
   readBool('injected', 'injected')
   readBool('timestamps', 'timestamps')
   readBool('usage', 'usage')
+  readBool('subagents', 'subagents')
   readBool('withLog', 'withLog')
 
   const rawScope = searchParams.get('scope')
   if (rawScope !== null) {
-    if (SCOPES.includes(rawScope)) options.scope = rawScope
+    if (SCOPES.includes(rawScope as Scope)) options.scope = rawScope as Scope
     else errors.push(`scope must be one of ${SCOPES.join(', ')}`)
   }
 
   const rawImages = searchParams.get('images')
   if (rawImages !== null) {
-    if (IMAGE_MODES.includes(rawImages)) options.images = rawImages
+    if (IMAGE_MODES.includes(rawImages as ImageMode)) options.images = rawImages as ImageMode
     else errors.push(`images must be one of ${IMAGE_MODES.join(', ')}`)
   }
 
@@ -303,11 +370,11 @@ export function optionsFromQuery(searchParams) {
 }
 
 /** Serialize options into query parameters, omitting anything left at its default. */
-export function optionsToQuery(options, save) {
+export function optionsToQuery(options: ExportOptions, save?: string): URLSearchParams {
   const base = defaultOptions()
   const params = new URLSearchParams()
   params.set('format', options.format)
-  for (const key of Object.keys(base)) {
+  for (const key of Object.keys(base) as Array<keyof ExportOptions>) {
     if (key === 'format') continue
     if (options[key] === base[key]) continue
     params.set(key, String(options[key]))
@@ -327,7 +394,7 @@ export function optionsToQuery(options, save) {
  * @param options - resolved export options.
  * @returns `embed`, `assets`, or `none`.
  */
-export function effectiveImageMode(format, options) {
+export function effectiveImageMode(format: Format, options: ExportOptions): Exclude<ImageMode, 'auto'> {
   // The sidecar carries the event log, not a rendered document: there is
   // nowhere to put an image and nothing that would read one.
   if (format === 'log') return 'none'
@@ -347,7 +414,7 @@ export function effectiveImageMode(format, options) {
  * @param fallback - used when the title yields nothing usable.
  * @returns a slug of at most 60 characters.
  */
-export function slugifyTitle(title, fallback = 'session') {
+export function slugifyTitle(title: string | undefined, fallback = 'session'): string {
   const cleaned = String(title ?? '')
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f]/gu, ' ')
@@ -364,19 +431,19 @@ export function slugifyTitle(title, fallback = 'session') {
  * @param epochMs - Unix epoch milliseconds.
  * @returns the date stamp used in export filenames.
  */
-export function dateStamp(epochMs) {
+export function dateStamp(epochMs: number): string {
   const date = new Date(epochMs)
-  const pad = (value) => String(value).padStart(2, '0')
+  const pad = (value: number): string => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
 /** The artifact base name shared by every produced file (no extension). */
-export function exportBaseName(title, createdAt) {
+export function exportBaseName(title: string, createdAt: number): string {
   return `dsh-chat-${slugifyTitle(title)}-${dateStamp(createdAt)}`
 }
 
 /** Extension for one format. */
-export function extensionFor(format) {
+export function extensionFor(format: Format): string {
   if (format === 'md') return 'md'
   if (format === 'html') return 'html'
   if (format === 'txt') return 'txt'
@@ -385,12 +452,12 @@ export function extensionFor(format) {
 }
 
 /** The single downloadable filename for a format. */
-export function exportFilename(format, title, createdAt) {
+export function exportFilename(format: Format, title: string, createdAt: number): string {
   return `${exportBaseName(title, createdAt)}.${extensionFor(format)}`
 }
 
 /** MIME type for one format. */
-export function contentTypeFor(format) {
+export function contentTypeFor(format: Format): string {
   if (format === 'md') return 'text/markdown; charset=utf-8'
   if (format === 'html') return 'text/html; charset=utf-8'
   if (format === 'txt') return 'text/plain; charset=utf-8'
@@ -402,10 +469,10 @@ export function contentTypeFor(format) {
  * Whether a format is plain text and therefore writable through `ctx.fs`.
  * The host filesystem exposes a text write and no binary write, so a bundle
  * cannot be saved into a directory. The sidecar is JSONL, which is text, so it
- * can be saved - and that is what makes `/export-md log --save` a usable way to
+ * can be saved - and that is what makes `/export-chat log --save` a usable way to
  * put a replayable copy next to the session it came from.
  */
-export function isTextFormat(format) {
+export function isTextFormat(format: Format): boolean {
   return format === 'md' || format === 'html' || format === 'txt' || format === 'log'
 }
 
@@ -421,7 +488,7 @@ export function isTextFormat(format) {
  * @param filename - the intended download name.
  * @returns a header value safe for any byte-string context.
  */
-export function contentDisposition(filename) {
+export function contentDisposition(filename: string | undefined): string {
   const value = String(filename ?? 'export')
   const ascii = value
     .replace(/[^\u0020-\u007e]/gu, '_')

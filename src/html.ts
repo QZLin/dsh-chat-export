@@ -9,8 +9,23 @@
 // Every piece of conversation text goes through `escapeHtml` before any markup
 // is added, so a session that contains HTML cannot inject it into the export.
 
+import type { ImageSource } from './markdown.js'
+import type { AttachmentRef, MessagePart, ToolEntry, Transcript } from './types.js'
+
+/** What one HTML document may ask for. */
+export interface HtmlRenderContext {
+  /** How an attachment reference becomes a source string, or null to describe it. */
+  imageSrc?: ImageSource
+  /** Render every reasoning disclosure open. */
+  openThinking?: boolean
+  /** Render every tool disclosure open. */
+  openTools?: boolean
+  /** Overrides the session title in the document. */
+  title?: string
+}
+
 /** Escape the five characters that matter in HTML text and attributes. */
-export function escapeHtml(value) {
+export function escapeHtml(value: unknown): string {
   return String(value ?? '')
     .replace(/&/gu, '&amp;')
     .replace(/</gu, '&lt;')
@@ -20,27 +35,27 @@ export function escapeHtml(value) {
 }
 
 /** Inline spans inside one line of prose. */
-function renderInline(text) {
+function renderInline(text: string): string {
   let out = escapeHtml(text)
-  out = out.replace(/`([^`]+)`/gu, (_match, code) => `<code>${code}</code>`)
+  out = out.replace(/`([^`]+)`/gu, (_match: string, code: string) => `<code>${code}</code>`)
   out = out.replace(/\*\*([^*]+)\*\*/gu, '<strong>$1</strong>')
   out = out.replace(/(^|[\s(])\*([^*\n]+)\*/gu, '$1<em>$2</em>')
   out = out.replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gu,
-    (_match, label, href) => `<a href="${href}" rel="noreferrer noopener" target="_blank">${label}</a>`,
+    (_match: string, label: string, href: string) => `<a href="${href}" rel="noreferrer noopener" target="_blank">${label}</a>`,
   )
   out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/gu, '$1<a href="$2" rel="noreferrer noopener" target="_blank">$2</a>')
   return out
 }
 
 /** One fenced code block. */
-function renderFence(body, language) {
+function renderFence(body: string, language: string): string {
   const cls = language === '' ? 'code' : `code language-${escapeHtml(language)}`
   return `<pre class="${cls}"><code>${escapeHtml(body)}</code></pre>`
 }
 
 /** A pipe table, when the block looks like one. */
-function renderTable(lines) {
+function renderTable(lines: readonly string[]): string | null {
   const rows = lines.map((line) =>
     line
       .replace(/^\s*\|/u, '')
@@ -48,7 +63,7 @@ function renderTable(lines) {
       .split('|')
       .map((cell) => cell.trim()),
   )
-  const aligns = rows[1].map((cell) => (/^:?-{2,}:?$/u.test(cell) ? 'ok' : null))
+  const aligns = (rows[1] ?? []).map((cell) => (/^:?-{2,}:?$/u.test(cell) ? 'ok' : null))
   if (aligns.some((value) => value === null)) return null
   const head = rows[0]
   const body = rows.slice(2)
@@ -69,9 +84,9 @@ function renderTable(lines) {
  * @param text - conversation text.
  * @returns safe HTML.
  */
-export function renderMarkdownBody(text) {
+export function renderMarkdownBody(text: string): string {
   const lines = String(text ?? '').split('\n')
-  const out = []
+  const out: string[] = []
   let index = 0
   while (index < lines.length) {
     const line = lines[index]
@@ -79,7 +94,7 @@ export function renderMarkdownBody(text) {
     const fenceMatch = /^\s*(`{3,}|~{3,})\s*([\w+-]*)\s*$/u.exec(line)
     if (fenceMatch !== null) {
       const marker = fenceMatch[1][0].repeat(fenceMatch[1].length)
-      const body = []
+      const body: string[] = []
       index += 1
       while (index < lines.length && !lines[index].trimStart().startsWith(marker)) {
         body.push(lines[index])
@@ -250,13 +265,13 @@ a{color:inherit;text-decoration:none}
 `
 
 /** Render one image part. */
-function imageHtml(ref, context) {
+function imageHtml(ref: AttachmentRef, context: HtmlRenderContext): string {
   const source = context.imageSrc === undefined ? null : context.imageSrc(ref)
   const name = ref.name === undefined || ref.name === '' ? String(ref.attachmentId ?? '图片') : String(ref.name)
   if (source === null || source === undefined) {
     return `<p class="note">图片：${escapeHtml(name)}（未内嵌）</p>`
   }
-  const meta = []
+  const meta: string[] = []
   if (typeof ref.width === 'number' && typeof ref.height === 'number') meta.push(`${ref.width}×${ref.height}`)
   if (typeof ref.bytes === 'number') meta.push(`${Math.round(ref.bytes / 1024)} KiB`)
   return `<figure><img src="${escapeHtml(source)}" alt="${escapeHtml(name)}" loading="lazy">${
@@ -271,7 +286,7 @@ function imageHtml(ref, context) {
  * call's title, the two places the chat view shows a short label instead of
  * the full body.
  */
-function firstLine(text, limit = 60) {
+function firstLine(text: string, limit = 60): string {
   const line = String(text ?? '')
     .split('\n')
     .map((row) => row.trim())
@@ -281,7 +296,7 @@ function firstLine(text, limit = 60) {
 }
 
 /** The `description` a tool call carries, used as its one-line title. */
-function toolDescription(entry) {
+function toolDescription(entry: ToolEntry): string {
   if (entry.arguments === '') return ''
   const args = parseJson(entry.arguments)
   if (args === null || typeof args.description !== 'string') return ''
@@ -289,8 +304,8 @@ function toolDescription(entry) {
 }
 
 /** Render a message's parts. */
-function partsHtml(parts, context, openThinking) {
-  const out = []
+function partsHtml(parts: readonly MessagePart[], context: HtmlRenderContext, openThinking: boolean): string {
+  const out: string[] = []
   for (const part of parts) {
     if (part.type === 'text') out.push(`<div class="md">${renderMarkdownBody(part.text)}</div>`)
     else if (part.type === 'reasoning') {
@@ -320,7 +335,7 @@ function partsHtml(parts, context, openThinking) {
 }
 
 /** A duration a human can read: `850ms`, `4.2s`, `32m 14s`. */
-export function formatDuration(ms) {
+export function formatDuration(ms: number | undefined): string {
   const value = Math.max(0, Number(ms) || 0)
   if (value < 1000) return `${Math.round(value)}ms`
   const seconds = value / 1000
@@ -332,7 +347,7 @@ export function formatDuration(ms) {
 }
 
 /** Parse a JSON string, or null when it is not JSON. */
-function parseJson(text) {
+function parseJson(text: string): any {
   try {
     return JSON.parse(String(text ?? ''))
   } catch {
@@ -344,8 +359,8 @@ function parseJson(text) {
 const ASK_TOOL = 'ask_user_question'
 
 /** Map answer records to `question id -> labels picked`. */
-function selectedMap(answers) {
-  const map = new Map()
+function selectedMap(answers: readonly any[]): Map<string, string[]> {
+  const map = new Map<string, string[]>()
   answers.forEach((answer, index) => {
     if (answer === null || typeof answer !== 'object') return
     const selected = Array.isArray(answer.selected) ? answer.selected.map(String) : []
@@ -361,18 +376,22 @@ function selectedMap(answers) {
  * @param selectedById - `Map` of question id to the labels that were picked.
  * @param options - `{ answered?, duration? }`.
  */
-function askCard(questions, selectedById, options = {}) {
+function askCard(
+  questions: readonly any[],
+  selectedById: Map<string, string[]>,
+  options: { answered?: boolean; duration?: string } = {},
+): string {
   let answeredCount = 0
   const blocks = questions.map((question, index) => {
-    const item = question !== null && typeof question === 'object' ? question : {}
+    const item: any = question !== null && typeof question === 'object' ? question : {}
     const selected = selectedById.get(String(item.id ?? index)) ?? []
     if (selected.length > 0) answeredCount += 1
 
     const header = String(item.header ?? '')
-    const options = Array.isArray(item.options) ? item.options : []
-    const items = options
-      .map((option) => {
-        const opt = option !== null && typeof option === 'object' ? option : { label: String(option ?? '') }
+    const optionList: any[] = Array.isArray(item.options) ? item.options : []
+    const items = optionList
+      .map((option: any) => {
+        const opt: any = option !== null && typeof option === 'object' ? option : { label: String(option ?? '') }
         const label = String(opt.label ?? '')
         const chosen = selected.includes(label)
         const desc =
@@ -409,7 +428,7 @@ function askCard(questions, selectedById, options = {}) {
  *
  * @returns the card HTML, or null when the arguments are not a question set.
  */
-function askHtml(entry) {
+function askHtml(entry: ToolEntry): string | null {
   const args = parseJson(entry.arguments)
   const questions = args !== null && Array.isArray(args.questions) ? args.questions : null
   if (questions === null || questions.length === 0) return null
@@ -428,7 +447,7 @@ function askHtml(entry) {
  * template literals are treated as plain strings, which is enough for a
  * question payload.
  */
-function balanced(text, openIndex) {
+function balanced(text: string, openIndex: number): string | null {
   let depth = 0
   let quote = ''
   for (let index = openIndex; index < text.length; index += 1) {
@@ -462,7 +481,7 @@ function balanced(text, openIndex) {
  * subset a question payload actually uses - objects, arrays, strings, numbers,
  * booleans, null - and returns null for anything else rather than guessing.
  */
-function readLiteral(source) {
+function readLiteral(source: string): any {
   let at = 0
   const skip = () => {
     while (at < source.length && /\s/u.test(source[at])) at += 1
@@ -499,12 +518,12 @@ function readLiteral(source) {
     if (start === at) fail()
     return source.slice(start, at)
   }
-  const readValue = () => {
+  const readValue = (): any => {
     skip()
     const char = source[at]
     if (char === '{') {
       at += 1
-      const object = {}
+      const object: Record<string, any> = {}
       skip()
       if (source[at] === '}') {
         at += 1
@@ -531,7 +550,7 @@ function readLiteral(source) {
     }
     if (char === '[') {
       at += 1
-      const array = []
+      const array: any[] = []
       skip()
       if (source[at] === ']') {
         at += 1
@@ -573,8 +592,8 @@ function readLiteral(source) {
 }
 
 /** Every question asked by `ask_user_question(...)` inside one program. */
-function questionsInCode(code) {
-  const questions = []
+function questionsInCode(code: string): any[] {
+  const questions: any[] = []
   let from = 0
   while (from < code.length) {
     const at = code.indexOf(ASK_TOOL, from)
@@ -594,7 +613,7 @@ function questionsInCode(code) {
 }
 
 /** Parse JSON that may be followed by trailing log lines. */
-function jsonPrefix(text) {
+function jsonPrefix(text: string): any {
   const raw = String(text ?? '')
   const direct = parseJson(raw)
   if (direct !== null) return direct
@@ -605,7 +624,7 @@ function jsonPrefix(text) {
 }
 
 /** Collect every `{ id, selected }` record anywhere in a returned value. */
-function collectAnswers(value, out, depth = 0) {
+function collectAnswers(value: any, out: any[], depth = 0): void {
   if (depth > 8 || value === null || typeof value !== 'object') return
   if (Array.isArray(value)) {
     for (const item of value) collectAnswers(item, out, depth + 1)
@@ -630,13 +649,13 @@ function collectAnswers(value, out, depth = 0) {
  *
  * @returns a card, or null when this call carries no readable question.
  */
-function nestedAskHtml(entry) {
+function nestedAskHtml(entry: ToolEntry): string | null {
   const args = parseJson(entry.arguments)
   const code = args !== null && typeof args.code === 'string' ? args.code : ''
   if (!code.includes(ASK_TOOL)) return null
   const questions = questionsInCode(code)
   if (questions.length === 0) return null
-  const found = []
+  const found: any[] = []
   if (entry.result !== null) collectAnswers(jsonPrefix(entry.result.text), found)
   const selectedById = selectedMap(found)
   return askCard(questions, selectedById, {
@@ -646,7 +665,7 @@ function nestedAskHtml(entry) {
 }
 
 /** Render one tool entry. */
-function toolHtml(entry, context, openTools) {
+function toolHtml(entry: ToolEntry, context: HtmlRenderContext, openTools: boolean): string {
   if (entry.name === ASK_TOOL) {
     const card = askHtml(entry)
     if (card !== null) return card
@@ -677,7 +696,7 @@ function toolHtml(entry, context, openTools) {
 }
 
 /** Imported lazily to keep this module's public surface about HTML. */
-function prettyJson(text) {
+function prettyJson(text: string): string {
   try {
     return JSON.stringify(JSON.parse(text), null, 2)
   } catch {
@@ -686,19 +705,19 @@ function prettyJson(text) {
 }
 
 /** Format a stamp for display. */
-function stamp(epochMs) {
+function stamp(epochMs: number | undefined): string {
   if (typeof epochMs !== 'number' || epochMs <= 0) return ''
   const date = new Date(epochMs)
-  const pad = (value) => String(value).padStart(2, '0')
+  const pad = (value: number): string => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(
     date.getSeconds(),
   )}`
 }
 
 /** The metadata table. */
-function metaHtml(transcript) {
+function metaHtml(transcript: Transcript): string {
   const { meta } = transcript
-  const rows = []
+  const rows: Array<[string, string]> = []
   if (meta.sessionId !== '') rows.push(['会话 ID', `<code>${escapeHtml(meta.sessionId)}</code>`])
   if (meta.cwd !== '') rows.push(['工作目录', `<code>${escapeHtml(meta.cwd)}</code>`])
   if (meta.models.length > 0) rows.push(['模型', meta.models.map((model) => `<code>${escapeHtml(model)}</code>`).join(' · ')])
@@ -756,10 +775,10 @@ apply();
  * @param context - `{ imageSrc?, openThinking?, openTools?, title? }`.
  * @returns the complete HTML document.
  */
-export function renderHtml(transcript, context = {}) {
+export function renderHtml(transcript: Transcript, context: HtmlRenderContext = {}): string {
   const { meta } = transcript
   const title = context.title ?? (meta.title === '' ? '会话记录' : meta.title)
-  const parts = []
+  const parts: string[] = []
   parts.push('<!doctype html>')
   parts.push('<html lang="zh-CN"><head><meta charset="utf-8">')
   parts.push('<meta name="viewport" content="width=device-width,initial-scale=1">')
@@ -774,7 +793,6 @@ export function renderHtml(transcript, context = {}) {
   parts.push('</div>')
   parts.push('<div class="wrap">')
   parts.push(`<h1>${escapeHtml(title)}</h1>`)
-  parts.push(`<p class="sub">由 dsh-chat-export 从 DeepSeek Harness 会话导出</p>`)
   parts.push(metaHtml(transcript))
 
   let openTurn = false

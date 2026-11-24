@@ -1,15 +1,20 @@
 {
   "name": "dsh-chat-export",
-  "version": "0.3.1",
-  "description": "Readable transcript export AND replayable import for DeepSeek Harness: turn any Session into a Markdown / HTML / ZIP transcript or a JSONL event log, and turn that log back into a real, continuable Session — from the Session header, /export-md, or /import-session.",
+  "version": "0.4.1",
+  "description": "Readable transcript export AND replayable import for DeepSeek Harness: turn any Session into a plain-text / Markdown / HTML / ZIP transcript or a JSONL event log, and turn that log back into a real, continuable Session — from the Session header, /export-chat, or /import-session.",
   "type": "module",
-  "main": "src/index.js",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.js",
-    "./client": "./src/client.js",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./dist/client.js",
     "./package.json": "./package.json"
   },
   "files": [
+    "dist",
     "src",
     "cordis.patch.yml",
     "README.md",
@@ -26,10 +31,12 @@
     "导出文字稿",
     "导入会话",
     "markdown",
+    "plain-text",
     "jsonl",
     "session",
     "export",
-    "import"
+    "import",
+    "typescript"
   ],
   "license": "MIT",
   "repository": {
@@ -39,11 +46,18 @@
   "engines": {
     "node": ">=22"
   },
+  "packageManager": "pnpm@12.22.0",
   "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "pnpm build",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "prepare": "pnpm build"
   },
   "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
     "vitest": "^3.2.4"
   },
   "dsh": {

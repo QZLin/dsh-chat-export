@@ -7,8 +7,27 @@
 // conversation itself - while the synthesized parts (headings, table cells)
 // are.
 
+import type {
+  AssistantEntry,
+  AttachmentRef,
+  MessagePart,
+  ToolEntry,
+  ToolResult,
+  Transcript,
+  UserEntry,
+} from './types.js'
+
+/** How one attachment reference becomes a source string, or null to describe it. */
+export type ImageSource = (ref: AttachmentRef) => string | null
+
+/** What a renderer may ask for. */
+export interface RenderContext {
+  imageSrc?: ImageSource
+  prettyJson?: boolean
+}
+
 /** A fenced code block whose fence is longer than any run inside the body. */
-export function fence(body, language = '') {
+export function fence(body: string, language = ''): string {
   const text = String(body ?? '')
   let longest = 0
   for (const match of text.matchAll(/`+/gu)) longest = Math.max(longest, match[0].length)
@@ -17,7 +36,7 @@ export function fence(body, language = '') {
 }
 
 /** Escape the characters that would break a Markdown table cell. */
-export function escapeTableCell(value) {
+export function escapeTableCell(value: unknown): string {
   return String(value ?? '')
     .replace(/\\/gu, '\\\\')
     .replace(/\|/gu, '\\|')
@@ -25,21 +44,21 @@ export function escapeTableCell(value) {
 }
 
 /** `YYYY-MM-DD HH:mm:ss` in local time; `--:--:--` for a missing stamp. */
-export function formatStamp(epochMs) {
+export function formatStamp(epochMs: number | undefined): string {
   if (typeof epochMs !== 'number' || !Number.isFinite(epochMs) || epochMs <= 0) return '--:--:--'
   const date = new Date(epochMs)
-  const pad = (value) => String(value).padStart(2, '0')
+  const pad = (value: number): string => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 /** `HH:mm:ss` in local time. */
-export function formatClock(epochMs) {
+export function formatClock(epochMs: number | undefined): string {
   const full = formatStamp(epochMs)
   return full === '--:--:--' ? full : full.slice(11)
 }
 
 /** A compact duration such as `1.2s`, `3m 04s`, or `1h 06m`. */
-export function formatDuration(ms) {
+export function formatDuration(ms: number | undefined | null): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ''
   if (ms < 1000) return `${Math.round(ms)}ms`
   // Round to whole seconds FIRST. Splitting an unrounded value and rounding the
@@ -55,14 +74,14 @@ export function formatDuration(ms) {
 }
 
 /** Thousands-separated integer. */
-export function formatNumber(value) {
+export function formatNumber(value: unknown): string {
   const number = Number(value)
   if (!Number.isFinite(number)) return '0'
   return Math.round(number).toLocaleString('en-US')
 }
 
 /** Human-readable byte size. */
-export function formatBytes(bytes) {
+export function formatBytes(bytes: unknown): string {
   const value = Number(bytes)
   if (!Number.isFinite(value) || value <= 0) return '0 B'
   if (value < 1024) return `${value} B`
@@ -71,15 +90,15 @@ export function formatBytes(bytes) {
 }
 
 /** One-line attachment description used when images are not rendered inline. */
-export function describeAttachment(ref) {
-  const parts = []
+export function describeAttachment(ref: AttachmentRef): string {
+  const parts: string[] = []
   if (typeof ref.width === 'number' && typeof ref.height === 'number') parts.push(`${ref.width}×${ref.height}`)
   if (typeof ref.bytes === 'number') parts.push(formatBytes(ref.bytes))
   return parts.join(', ')
 }
 
 /** Display name for an attachment reference. */
-export function attachmentName(ref) {
+export function attachmentName(ref: AttachmentRef): string {
   if (typeof ref.name === 'string' && ref.name !== '') return ref.name
   const id = String(ref.attachmentId ?? 'attachment')
   return id.length > 24 ? `${id.slice(0, 21)}…` : id
@@ -93,22 +112,25 @@ export function attachmentName(ref) {
  * nobody scans twice, so it stays a single dim line; the second pair is a
  * table. Zero-valued usage fields are dropped rather than printed as zeroes.
  */
-function renderMeta(transcript) {
+function renderMeta(transcript: Transcript): string[] {
   const { meta } = transcript
   const counts = meta.counts
-  const lines = []
+  const lines: string[] = []
 
-  const identity = []
+  const identity: string[] = []
   if (meta.sessionId !== '') identity.push(`\`${escapeTableCell(meta.sessionId)}\``)
   if (meta.cwd !== '') identity.push(`\`${escapeTableCell(meta.cwd)}\``)
   if (identity.length > 0) lines.push(identity.join(' · '), '')
 
-  const rows = []
+  const rows: Array<[string, string]> = []
   if (meta.models.length > 0) {
     rows.push(['模型', meta.models.map((model) => `\`${escapeTableCell(model)}\``).join(' · ')])
   }
   if (meta.createdAt > 0) {
-    const span = meta.updatedAt > meta.createdAt ? ` → ${formatStamp(meta.updatedAt)}（${formatDuration(meta.updatedAt - meta.createdAt)}）` : ''
+    const span =
+      meta.updatedAt > meta.createdAt
+        ? ` → ${formatStamp(meta.updatedAt)}（${formatDuration(meta.updatedAt - meta.createdAt)}）`
+        : ''
     rows.push(['时间', `${formatStamp(meta.createdAt)}${span}`])
   }
   const size = [`${formatNumber(counts.turns)} 轮`, `${formatNumber(counts.steps)} 步`, `${formatNumber(counts.toolCalls)} 次工具调用`]
@@ -136,7 +158,7 @@ function renderMeta(transcript) {
 }
 
 /** Render one image part. */
-function renderImage(part, context) {
+function renderImage(part: Extract<MessagePart, { type: 'image' }>, context: RenderContext): string {
   const source = context.imageSrc === undefined ? null : context.imageSrc(part.ref)
   const name = attachmentName(part.ref)
   if (source === null || source === undefined) {
@@ -169,10 +191,10 @@ function renderImage(part, context) {
  * @param text - one message body.
  * @returns the body with headings demoted and block HTML neutralized.
  */
-export function normalizeMessageBody(text) {
+export function normalizeMessageBody(text: string): string {
   const lines = String(text ?? '').split('\n')
-  const out = []
-  let fence = null
+  const out: string[] = []
+  let fence: string | null = null
   for (const line of lines) {
     const marker = /^\s*(`{3,}|~{3,})/.exec(line)
     if (fence === null && marker !== null) {
@@ -197,13 +219,15 @@ export function normalizeMessageBody(text) {
 }
 
 /** Render one message part list. */
-function renderParts(parts, context) {
-  const blocks = []
+function renderParts(parts: readonly MessagePart[], context: RenderContext): string[] {
+  const blocks: string[] = []
   for (const part of parts) {
     if (part.type === 'text') blocks.push(normalizeMessageBody(part.text))
     else if (part.type === 'reasoning') {
       const length = Array.from(part.text).length
-      blocks.push(`<details>\n<summary>思考（${formatNumber(length)} 字）</summary>\n\n${normalizeMessageBody(part.text)}\n\n</details>`)
+      blocks.push(
+        `<details>\n<summary>思考（${formatNumber(length)} 字）</summary>\n\n${normalizeMessageBody(part.text)}\n\n</details>`,
+      )
     } else if (part.type === 'image') blocks.push(renderImage(part, context))
     else if (part.type === 'file') {
       const source = context.imageSrc === undefined ? null : context.imageSrc(part.ref)
@@ -215,12 +239,12 @@ function renderParts(parts, context) {
 }
 
 /** The one-line label for a tool entry, used as its disclosure summary. */
-export function toolSummary(entry) {
+export function toolSummary(entry: ToolEntry): string {
   const bits = [`\`${entry.name}\``]
   if (entry.result !== null && entry.result.isError) bits.push('· 出错')
   const duration = formatDuration(entry.durationMs)
   if (duration !== '') bits.push(`· ${duration}`)
-  const result = entry.result
+  const result: ToolResult | null = entry.result
   if (result !== null) {
     if (result.truncated) bits.push(`· 结果已截断（共 ${formatNumber(result.totalChars)} 字）`)
     else bits.push(`· 结果 ${formatNumber(result.totalLines)} 行`)
@@ -236,8 +260,8 @@ export function toolSummary(entry) {
  * transcript into a log. Collapsed, the conversation reads as a conversation
  * and any call can still be opened in full.
  */
-function renderTool(entry, context) {
-  const inner = []
+function renderTool(entry: ToolEntry, context: RenderContext): string[] {
+  const inner: string[] = []
   if (entry.arguments !== '') {
     const pretty = context.prettyJson === false ? entry.arguments : prettyJson(entry.arguments)
     inner.push('**参数**', '', fence(pretty, 'json'))
@@ -248,7 +272,7 @@ function renderTool(entry, context) {
     inner.push('**结果**', '', fence(body, 'text'))
   }
 
-  const blocks = []
+  const blocks: string[] = []
   if (inner.length === 0) blocks.push(`**${toolSummary(entry)}**`)
   else blocks.push(`<details>\n<summary>${toolSummary(entry)}</summary>\n\n${inner.join('\n')}\n\n</details>`)
   for (const ref of entry.result?.images ?? []) blocks.push(renderImage({ type: 'image', ref }, context))
@@ -256,7 +280,7 @@ function renderTool(entry, context) {
 }
 
 /** Pretty-print a JSON string, falling back to the raw text. */
-export function prettyJson(text) {
+export function prettyJson(text: string): string {
   try {
     return JSON.stringify(JSON.parse(text), null, 2)
   } catch {
@@ -265,7 +289,7 @@ export function prettyJson(text) {
 }
 
 /** Label for one assistant heading. */
-function assistantLabel(entry, options) {
+function assistantLabel(entry: AssistantEntry, options: { timestamps: boolean }): string {
   const bits = ['助手']
   if (options.timestamps && entry.at > 0) bits.push(formatClock(entry.at))
   if (entry.model !== '') bits.push(`\`${entry.model}\``)
@@ -281,12 +305,10 @@ function assistantLabel(entry, options) {
  *   usable source string, or null to describe the image instead of embedding it.
  * @returns the Markdown document.
  */
-export function renderMarkdown(transcript, context = {}) {
+export function renderMarkdown(transcript: Transcript, context: RenderContext = {}): string {
   const { meta } = transcript
-  const out = []
+  const out: string[] = []
   out.push(`# ${meta.title === '' ? '会话记录' : meta.title}`)
-  out.push('')
-  out.push(`> 由 [dsh-chat-export](https://github.com/DDDMUC/dsh-chat-export) 从 DeepSeek Harness 会话导出`)
   out.push('')
   out.push(...renderMeta(transcript))
   out.push('')
@@ -306,11 +328,12 @@ export function renderMarkdown(transcript, context = {}) {
     }
 
     if (entry.kind === 'user') {
-      const bits = [entry.human ? '用户' : '注入内容']
-      if (meta.options.timestamps && entry.at > 0) bits.push(formatClock(entry.at))
-      if (!entry.human && entry.origin !== '') bits.push(`\`${entry.origin}\``)
+      const userEntry: UserEntry = entry
+      const bits = [userEntry.human ? '用户' : '注入内容']
+      if (meta.options.timestamps && userEntry.at > 0) bits.push(formatClock(userEntry.at))
+      if (!userEntry.human && userEntry.origin !== '') bits.push(`\`${userEntry.origin}\``)
       out.push('', `### ${bits.join(' · ')}`)
-      out.push('', ...interleave(renderParts(entry.parts, context)))
+      out.push('', ...interleave(renderParts(userEntry.parts, context)))
       continue
     }
 
@@ -329,7 +352,15 @@ export function renderMarkdown(transcript, context = {}) {
     }
 
     if (entry.kind === 'system') {
-      out.push('', '<details>', `<summary>系统提示（回合 ${entry.turn ?? '?'}）</summary>`, '', normalizeMessageBody(entry.text), '', '</details>')
+      out.push(
+        '',
+        '<details>',
+        `<summary>系统提示（回合 ${entry.turn ?? '?'}）</summary>`,
+        '',
+        normalizeMessageBody(entry.text),
+        '',
+        '</details>',
+      )
     }
   }
 
@@ -338,8 +369,8 @@ export function renderMarkdown(transcript, context = {}) {
 }
 
 /** Join rendered blocks with the blank line Markdown needs between them. */
-function interleave(blocks) {
-  const out = []
+function interleave(blocks: readonly string[]): string[] {
+  const out: string[] = []
   for (const block of blocks) {
     if (out.length > 0) out.push('')
     out.push(block)

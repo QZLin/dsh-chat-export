@@ -25,9 +25,18 @@ import { resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { decodeSessionArtifact } from './zstd.js'
+import type {
+  AttachmentRef,
+  ExportServices,
+  FsTarget,
+  HostContext,
+  SessionEvent,
+  SessionHeader,
+  SessionLog,
+} from './types.js'
 
 /** Media type to archive extension for the raster types the store accepts. */
-const MEDIA_EXTENSIONS = {
+const MEDIA_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
@@ -37,13 +46,27 @@ const MEDIA_EXTENSIONS = {
 /** Cap on one generic file attachment pulled into a bundle. */
 export const MAX_FILE_ATTACHMENT_BYTES = 8 * 1024 * 1024
 
+/** Options that narrow a direct artifact read. */
+export interface ReadOptions {
+  /** Overrides the sessions root, so the whole chain is testable. */
+  root?: string
+}
+
+/** One failed reader attempt, kept so the final error can say what happened. */
+interface ReadAttempt {
+  message: string
+  missing: boolean
+}
+
 /** The services one export needs, or `undefined` for each that is missing. */
-export function exportServices(ctx) {
+export function exportServices(ctx: HostContext): ExportServices {
   return {
     persistence: ctx.get('sessionPersistence'),
     query: ctx.get('sessionQuery'),
     attachments: ctx.get('attachments'),
     fs: ctx.get('fs'),
+    sessions: ctx.get('sessions'),
+    sandboxPolicy: ctx.get('sandboxPolicy'),
   }
 }
 
@@ -58,8 +81,8 @@ export function exportServices(ctx) {
  * @param dir - one session directory.
  * @returns its newest artifact path, or undefined when none is present.
  */
-export function newestGeneration(dir) {
-  let best
+export function newestGeneration(dir: string): string | undefined {
+  let best: string | undefined
   let bestVersion = -1
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile()) continue
@@ -86,7 +109,7 @@ export function newestGeneration(dir) {
  *   so callers and tests do not have to mutate the real environment).
  * @returns the resolved absolute home path.
  */
-export function dshHome(env = process.env) {
+export function dshHome(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.DSH_HOME
   // A literal "undefined" or "null" string is treated as unset: shells and
   // wrappers set those by accident, and following them would hide every session
@@ -99,12 +122,12 @@ export function dshHome(env = process.env) {
 }
 
 /** Extension for one image media type. */
-export function mediaExtension(mediaType) {
-  return MEDIA_EXTENSIONS[mediaType] ?? 'bin'
+export function mediaExtension(mediaType: string | undefined): string {
+  return mediaType === undefined ? 'bin' : (MEDIA_EXTENSIONS[mediaType] ?? 'bin')
 }
 
 /** `session-<uuid>` and `<uuid>` are two spellings of the same session id. */
-export function idVariants(sessionId) {
+export function idVariants(sessionId: string): string[] {
   const value = String(sessionId)
   const out = [value]
   if (value.startsWith('session-')) out.push(value.slice('session-'.length))
@@ -122,9 +145,14 @@ export function idVariants(sessionId) {
  *   artifact read, so the whole chain is testable against a fixture directory.
  * @returns `{ header, events, source }`, or `undefined` when the id is unknown.
  */
-export async function readSessionLog(services, sessionId, signal, readOptions = {}) {
-  const options = signal === undefined ? {} : { signal }
-  const attempts = []
+export async function readSessionLog(
+  services: ExportServices,
+  sessionId: string,
+  signal?: AbortSignal,
+  readOptions: ReadOptions = {},
+): Promise<SessionLog | undefined> {
+  const options: { signal?: AbortSignal } = signal === undefined ? {} : { signal }
+  const attempts: ReadAttempt[] = []
 
   if (services.persistence !== undefined && typeof services.persistence.open === 'function') {
     for (const variant of idVariants(sessionId)) {
@@ -198,7 +226,11 @@ export async function readSessionLog(services, sessionId, signal, readOptions = 
  * @param options - `{ root }` overrides the sessions root (for tests).
  * @returns `{ header, events, source }`, or undefined when no artifact is found.
  */
-export function readArtifactDirectly(sessionId, signal, options = {}) {
+export function readArtifactDirectly(
+  sessionId: string,
+  signal?: AbortSignal,
+  options: ReadOptions = {},
+): SessionLog | undefined {
   signal?.throwIfAborted()
   const root = options.root ?? join(dshHome(), 'sessions')
   if (!existsSync(root)) return undefined
@@ -213,8 +245,8 @@ export function readArtifactDirectly(sessionId, signal, options = {}) {
         const rows = decodeSessionArtifact(readFileSync(newest))
           .split('\n')
           .filter((line) => line !== '')
-          .map((line) => JSON.parse(line))
-        return { header: rows[0], events: rows.slice(1), source: 'artifact' }
+          .map((line) => JSON.parse(line) as SessionHeader | SessionEvent)
+        return { header: rows[0] as SessionHeader, events: rows.slice(1) as SessionEvent[], source: 'artifact' }
       } catch (error) {
         throw new Error(`could not read the session log: artifact ${newest} (${errorMessage(error)})`)
       }
@@ -224,7 +256,7 @@ export function readArtifactDirectly(sessionId, signal, options = {}) {
 }
 
 /** Message text of an unknown thrown value. */
-function errorMessage(error) {
+function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -233,7 +265,7 @@ function errorMessage(error) {
  * @param error - the thrown value.
  * @returns true for an absence, false for a real failure.
  */
-function isMissing(error) {
+function isMissing(error: unknown): boolean {
   const name = error instanceof Error ? error.name : ''
   if (/not.?found/iu.test(name)) return true
   return /not.?found|no such|missing|does not exist|unknown session|no session/iu.test(errorMessage(error))
@@ -252,7 +284,12 @@ function isMissing(error) {
  * @param signal - optional cancellation.
  * @returns the title, or an empty string when the session has none yet.
  */
-export async function readSessionTitle(services, sessionId, events, signal) {
+export async function readSessionTitle(
+  services: ExportServices,
+  sessionId: string,
+  events: readonly SessionEvent[],
+  signal?: AbortSignal,
+): Promise<string> {
   if (services.query !== undefined && typeof services.query.readTitle === 'function') {
     for (const variant of idVariants(sessionId)) {
       try {
@@ -265,7 +302,9 @@ export async function readSessionTitle(services, sessionId, events, signal) {
   }
   let title = ''
   for (const event of events) {
-    if (event.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title !== '') title = event.data.title
+    if (event.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title !== '') {
+      title = event.data.title
+    }
   }
   return title
 }
@@ -277,10 +316,15 @@ export async function readSessionTitle(services, sessionId, events, signal) {
  * @param signal - optional cancellation.
  * @returns the bytes, or `undefined` when they cannot be read.
  */
-export async function readImageBytes(services, ref, signal) {
-  if (services.attachments === undefined || typeof services.attachments.readImage !== 'function') return undefined
+export async function readImageBytes(
+  services: ExportServices,
+  ref: AttachmentRef,
+  signal?: AbortSignal,
+): Promise<Buffer | undefined> {
+  const store = services.attachments
+  if (store === undefined || typeof store.readImage !== 'function') return undefined
   try {
-    const stored = await services.attachments.readImage(ref, signal)
+    const stored = await store.readImage(ref, signal)
     if (stored === undefined || stored.data === undefined) return undefined
     return Buffer.from(stored.data)
   } catch {
@@ -295,13 +339,18 @@ export async function readImageBytes(services, ref, signal) {
  * @param signal - optional cancellation.
  * @returns the bytes, or `undefined` when unreadable or over the cap.
  */
-export async function readFileBytes(services, ref, signal) {
-  if (services.attachments === undefined || typeof services.attachments.readFileStream !== 'function') return undefined
+export async function readFileBytes(
+  services: ExportServices,
+  ref: AttachmentRef,
+  signal?: AbortSignal,
+): Promise<Buffer | undefined> {
+  const store = services.attachments
+  if (store === undefined || typeof store.readFileStream !== 'function') return undefined
   if (typeof ref.bytes === 'number' && ref.bytes > MAX_FILE_ATTACHMENT_BYTES) return undefined
   try {
-    const chunks = []
+    const chunks: Buffer[] = []
     let total = 0
-    for await (const chunk of services.attachments.readFileStream(ref, signal)) {
+    for await (const chunk of store.readFileStream(ref, signal)) {
       const buffer = Buffer.from(chunk)
       total += buffer.length
       if (total > MAX_FILE_ATTACHMENT_BYTES) return undefined
@@ -314,10 +363,43 @@ export async function readFileBytes(services, ref, signal) {
 }
 
 /**
+ * The session's own last `sandbox/mode` event, or `undefined` when it never switched.
+ *
+ * The policy service folds exactly this event into the projection it reads
+ * (`effective = projection state ?? the deployment default`). Folding it here
+ * as well costs nothing and survives the case that matters for an export: an
+ * agentless HTTP route is not an agent call, so the projection it consults may
+ * not have been hydrated yet and the fold would silently fall back to the
+ * deployment default (`workspace-write`), denying a path the session's own
+ * standing mode would allow.
+ *
+ * @param events - the session's raw events, in order.
+ * @returns the last recorded mode, if the session ever recorded one.
+ */
+export function sessionSandboxMode(events: readonly SessionEvent[]): string | undefined {
+  const modes = ['read-only', 'workspace-write', 'danger-full-access']
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.type !== 'sandbox/mode') continue
+    const mode = event.data?.mode
+    return typeof mode === 'string' && modes.includes(mode) ? mode : undefined
+  }
+  return undefined
+}
+
+/** Where a save goes, and the session whose standing permissions govern it. */
+export interface SaveContext {
+  /** The session being exported; its cwd and policy apply. */
+  sessionId?: string
+  /** The session's own recorded sandbox mode, from {@link sessionSandboxMode}. */
+  mode?: string
+}
+
+/**
  * Write one text artifact into a chosen directory through `ctx.fs`.
  *
  * `ctx.fs` is the sanctioned, sandbox-aware writer: it refuses paths outside
- * the execution world's allowed roots unless the caller is granted a wider
+ * the execution world's allowed roots unless the caller carries a wider
  * policy, which is exactly the behaviour a plugin should not route around.
  * It also has no binary write, which is why only the text formats can be saved.
  *
@@ -325,16 +407,89 @@ export async function readFileBytes(services, ref, signal) {
  * @param path - absolute target path.
  * @param content - UTF-8 text.
  * @param signal - optional cancellation.
+ * @param save - the exporting session and its own recorded mode.
  * @returns `{ path, operation }` after a successful write.
  */
-export async function writeTextFile(services, path, content, signal) {
+export async function writeTextFile(
+  services: ExportServices,
+  path: string,
+  content: string,
+  signal?: AbortSignal,
+  save: SaveContext = {},
+): Promise<{ path: string; operation: string }> {
   const fs = services.fs
   if (fs === undefined || typeof fs.resolve !== 'function' || typeof fs.writeText !== 'function') {
     throw new Error('the fs service is unavailable, so saving to a directory is not possible')
   }
-  const target = await fs.resolve(path, { signal })
+  const target: FsTarget = await fs.resolve(path, { signal })
   const existing = typeof fs.stat === 'function' ? await fs.stat(target, signal) : undefined
   const intent = existing === undefined ? { kind: 'createIfAbsent' } : { kind: 'replaceIfVersion', version: existing.version }
-  await fs.writeText(target, content, intent, signal)
+  // HTTP routes are agentless: an omitted policy uses the deployment default,
+  // not the target session's standing permissions. Resolve the exact live
+  // session through the official store, and fold the mode the session itself
+  // recorded so a projection that has not been hydrated cannot silently demote
+  // it. Nothing here widens the policy beyond what the session already holds.
+  const session = save.sessionId === undefined
+    ? undefined
+    : idVariants(save.sessionId).map((id) => services.sessions?.get(id)).find((value) => value !== undefined)
+  const request: { session?: unknown; mode?: string } = {}
+  if (session !== undefined) request.session = session
+  if (save.mode !== undefined) request.mode = save.mode
+  const policy = services.sandboxPolicy?.resolve(request)
+  try {
+    await fs.writeText(target, content, intent, signal, policy)
+  } catch (error) {
+    throw explainDenial(error, path, {
+      mode: save.mode,
+      sessionFound: session !== undefined,
+      // `ctx.fs` falls back to the deployment default when the caller carries
+      // nothing, so knowing whether this plugin could resolve a policy at all
+      // is the difference between "the session says no" and "we could not ask".
+      policyResolved: services.sandboxPolicy !== undefined && policy !== undefined,
+    })
+  }
   return { path: target.displayPath ?? path, operation: existing === undefined ? 'create' : 'update' }
+}
+
+/**
+ * Turn a sandbox refusal into something the person who chose the directory can act on.
+ *
+ * The raw message names the target and the mode, which is the whole story for a
+ * tool call but not for a human in a dialog: they picked this directory by hand,
+ * so the useful question is *which* mode applied and *why* the save could not
+ * see their session's permissions. Passing the cause through unchanged hides
+ * exactly that.
+ *
+ * @param error - whatever the writer threw.
+ * @param path - the requested target.
+ * @param facts - what the plugin managed to resolve before the write.
+ * @returns the original error, or a refusal that states the resolved policy.
+ */
+function explainDenial(
+  error: unknown,
+  path: string,
+  facts: { mode?: string; sessionFound: boolean; policyResolved: boolean },
+): unknown {
+  const message = error instanceof Error ? error.message : String(error)
+  const denied = /access denied under ([a-z-]+) mode/u.exec(message)
+  if (denied === null) return error
+  const applied = denied[1]
+  const why = !facts.policyResolved
+    ? '插件没能从宿主拿到 sandboxPolicy 服务，所以写入只能沿用部署默认策略。'
+    : facts.mode === undefined
+      ? '这个会话的日志里没有记录过 sandbox/mode 切换，因此沿用部署默认策略。'
+      : facts.sessionFound
+        ? `这个会话记录的模式是 ${facts.mode}，但宿主仍按 ${applied} 判定。`
+        : `插件读到了会话记录的 ${facts.mode}，但没在宿主里找到它的实时会话。`
+  const detail = [
+    `写入被沙箱拒绝：${path}。`,
+    `实际生效的策略是 ${applied}。`,
+    why,
+    applied === 'workspace-write'
+      ? '可选做法：保存到该会话工作目录内（目录留空即 dsh-chat-exports/），或改用浏览器下载再另存到目标磁盘。'
+      : '可选做法：切换该会话的权限模式后重试，或改用浏览器下载。',
+  ].join('')
+  const explained = new Error(detail, { cause: error })
+  explained.name = 'ExportSandboxDenied'
+  return explained
 }

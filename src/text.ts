@@ -18,6 +18,7 @@ import {
   prettyJson,
   toolSummary,
 } from './markdown.js'
+import type { AttachmentRef, MessagePart, ToolEntry, Transcript } from './types.js'
 
 /** Rule widths kept short enough to survive an 80-column terminal. */
 const WIDE_RULE = '='.repeat(72)
@@ -27,19 +28,19 @@ const THIN_RULE = '-'.repeat(72)
 const INDENT = '  '
 
 /** One `label  value` line in the header block. */
-function metaLine(label, value) {
+function metaLine(label: string, value: string): string {
   return `${label}  ${value}`
 }
 
 /** `name（640×480, 2.0 KiB）` for one attachment reference. */
-function describeAttachmentRef(ref) {
+function describeAttachmentRef(ref: AttachmentRef): string {
   const name = ref.name === undefined || ref.name === '' ? String(ref.attachmentId ?? '附件') : String(ref.name)
   const detail = describeAttachment(ref)
   return detail === '' ? name : `${name}（${detail}）`
 }
 
 /** The header block: title, identity, and the fact lines. */
-function renderHeader(transcript) {
+function renderHeader(transcript: Transcript): string[] {
   const { meta } = transcript
   const counts = meta.counts
   const lines = [meta.title === '' ? '会话记录' : meta.title, WIDE_RULE, '']
@@ -75,12 +76,12 @@ function renderHeader(transcript) {
   }
   if (meta.scope === 'surface') lines.push(metaLine('范围', '仅当前模型上下文'))
 
-  lines.push('', '由 dsh-chat-export 从 DeepSeek Harness 会话导出', THIN_RULE, '')
+  lines.push('', THIN_RULE, '')
   return lines
 }
 
 /** Indent every line of a block by one or more steps. */
-function indentBlock(text, steps = 1) {
+function indentBlock(text: string, steps = 1): string {
   const prefix = INDENT.repeat(steps)
   return String(text ?? '')
     .split('\n')
@@ -89,7 +90,7 @@ function indentBlock(text, steps = 1) {
 }
 
 /** A `label  first line` line with the rest of the body hanging under it. */
-function labelled(label, body) {
+function labelled(label: string, body: string): string {
   const lines = String(body ?? '').split('\n')
   const pad = ' '.repeat(label.length + 2)
   const head = `${INDENT.repeat(2)}${label}  ${lines[0] ?? ''}`
@@ -98,12 +99,12 @@ function labelled(label, body) {
 }
 
 /** The tool summary with the code-span markers removed. */
-function plainToolSummary(entry) {
+function plainToolSummary(entry: ToolEntry): string {
   return toolSummary(entry).replace(/`/gu, '')
 }
 
 /** One tool entry as an indented block. */
-function renderTool(entry) {
+function renderTool(entry: ToolEntry): string {
   const lines = [`${INDENT}[工具] ${plainToolSummary(entry)}`]
   if (entry.arguments !== '') lines.push(labelled('参数', prettyJson(entry.arguments)))
   if (entry.result !== null) {
@@ -114,8 +115,8 @@ function renderTool(entry) {
 }
 
 /** The indented blocks of one message's parts. */
-function renderParts(parts) {
-  const blocks = []
+function renderParts(parts: readonly MessagePart[]): string[] {
+  const blocks: string[] = []
   for (const part of parts) {
     if (part.type === 'text') blocks.push(indentBlock(part.text))
     else if (part.type === 'reasoning') {
@@ -128,7 +129,7 @@ function renderParts(parts) {
 }
 
 /** A labelled message heading. */
-function messageHeading(bits) {
+function messageHeading(bits: readonly string[]): string {
   return bits.join(' ')
 }
 
@@ -138,11 +139,11 @@ function messageHeading(bits) {
  * @param transcript - the model returned by `buildTranscript`.
  * @returns the text document, ending in exactly one newline.
  */
-export function renderText(transcript) {
+export function renderText(transcript: Transcript): string {
   const { meta } = transcript
   const out = renderHeader(transcript)
 
-  const pushMessage = (heading, parts) => {
+  const pushMessage = (heading: string, parts: readonly MessagePart[]): void => {
     out.push(heading)
     const blocks = renderParts(parts)
     if (blocks.length === 0) blocks.push(`${INDENT}（本条没有可显示的内容）`)

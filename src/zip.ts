@@ -12,8 +12,24 @@
 
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 
+/** One entry handed to `buildZip`. */
+export interface ZipEntryInput {
+  /** Archive-relative path; it is normalized by `safeEntryPath`. */
+  path: string
+  /** The payload: text is encoded as UTF-8. */
+  data: string | Uint8Array
+  /** Deflate the payload; defaults to true. */
+  compress?: boolean
+}
+
+/** Options for one archive. */
+export interface ZipOptions {
+  /** Epoch milliseconds stamped on every entry; defaults to "now". */
+  modifiedAt?: number
+}
+
 /** CRC-32 lookup table, built once. */
-const CRC_TABLE = (() => {
+const CRC_TABLE = ((): Uint32Array => {
   const table = new Uint32Array(256)
   for (let index = 0; index < 256; index += 1) {
     let value = index
@@ -30,16 +46,16 @@ const CRC_TABLE = (() => {
  * @param buffer - the bytes.
  * @returns the unsigned 32-bit checksum.
  */
-export function crc32(buffer) {
+export function crc32(buffer: Uint8Array): number {
   let crc = 0xffffffff
   for (let index = 0; index < buffer.length; index += 1) {
-    crc = CRC_TABLE[(crc ^ buffer[index]) & 0xff] ^ (crc >>> 8)
+    crc = CRC_TABLE[(crc ^ (buffer[index] as number)) & 0xff] ^ (crc >>> 8)
   }
   return (crc ^ 0xffffffff) >>> 0
 }
 
 /** MS-DOS date/time pair for one epoch millisecond value. */
-function dosDateTime(epochMs) {
+function dosDateTime(epochMs: number): { time: number; date: number } {
   const date = new Date(epochMs)
   const year = Math.max(1980, date.getFullYear())
   return {
@@ -49,10 +65,11 @@ function dosDateTime(epochMs) {
 }
 
 /** Coerce an entry's payload into bytes. */
-function toBuffer(value) {
+function toBuffer(value: string | Uint8Array | undefined): Buffer {
+  if (value === undefined) return Buffer.alloc(0)
   if (Buffer.isBuffer(value)) return value
   if (value instanceof Uint8Array) return Buffer.from(value)
-  return Buffer.from(String(value ?? ''), 'utf8')
+  return Buffer.from(String(value), 'utf8')
 }
 
 /**
@@ -64,7 +81,7 @@ function toBuffer(value) {
  * @param path - the requested entry name.
  * @returns a relative, forward-slashed, traversal-free entry name.
  */
-export function safeEntryPath(path) {
+export function safeEntryPath(path: string | undefined): string {
   const cleaned = String(path ?? '')
     .replace(/\\/gu, '/')
     // eslint-disable-next-line no-control-regex
@@ -84,11 +101,11 @@ export function safeEntryPath(path) {
  * @param options - `{ modifiedAt? }` epoch milliseconds stamped on every entry.
  * @returns the complete archive bytes.
  */
-export function buildZip(entries, options = {}) {
+export function buildZip(entries: readonly ZipEntryInput[], options: ZipOptions = {}): Buffer {
   const modifiedAt = typeof options.modifiedAt === 'number' ? options.modifiedAt : Date.now()
   const stamp = dosDateTime(modifiedAt)
-  const localParts = []
-  const centralParts = []
+  const localParts: Buffer[] = []
+  const centralParts: Buffer[] = []
   let offset = 0
   let count = 0
 
@@ -162,19 +179,22 @@ export function buildZip(entries, options = {}) {
  * @param buffer - the archive bytes.
  * @returns `Map<string, Buffer>` in central-directory order.
  */
-export function readZip(buffer) {
+export function readZip(buffer: Uint8Array): Map<string, Buffer> {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
   // The end-of-central-directory record sits at the very end (its comment is
   // empty in everything this plugin writes), but scan back over the maximum
   // comment length so a foreign archive with a comment still resolves.
   let eocd = -1
   for (let i = buf.length - 22; i >= 0 && i >= buf.length - 22 - 0xffff; i -= 1) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i
+      break
+    }
   }
   if (eocd < 0) throw new Error('not a zip archive: no end-of-central-directory record')
   const count = buf.readUInt16LE(eocd + 10)
   let offset = buf.readUInt32LE(eocd + 16)
-  const entries = new Map()
+  const entries = new Map<string, Buffer>()
   for (let index = 0; index < count; index += 1) {
     if (buf.readUInt32LE(offset) !== 0x02014b50) throw new Error('bad central directory signature')
     const method = buf.readUInt16LE(offset + 10)
@@ -191,7 +211,7 @@ export function readZip(buffer) {
     const localExtraLength = buf.readUInt16LE(localOffset + 28)
     const bodyStart = localOffset + 30 + localNameLength + localExtraLength
     const body = buf.subarray(bodyStart, bodyStart + compressedSize)
-    let data
+    let data: Buffer
     if (method === 0) data = Buffer.from(body)
     else if (method === 8) data = inflateRawSync(body)
     else throw new Error(`unsupported compression method ${method}`)

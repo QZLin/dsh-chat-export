@@ -6,16 +6,43 @@
 // would hand to the browser.
 
 import { buildTranscript, attachmentKey } from './transcript.js'
-import { renderMarkdown } from './markdown.js'
+import { renderMarkdown, type ImageSource } from './markdown.js'
 import { renderText } from './text.js'
 import { escapeHtml, renderHtml } from './html.js'
 import { buildZip } from './zip.js'
 import { buildLogArtifact, LOG_FILENAME } from './log.js'
 import { effectiveImageMode, exportBaseName, exportFilename, contentTypeFor, PLUGIN_ID } from './options.js'
+import type { ExportOptions } from './options.js'
 import { mediaExtension } from './sources.js'
+import type {
+  AttachmentRef,
+  AttachmentSink,
+  ExportArtifact,
+  SessionEvent,
+  SessionHeader,
+  SubagentTranscript,
+  Transcript,
+} from './types.js'
+
+/** Everything one export needs, with I/O injected. */
+export interface ProduceExportInput {
+  /** The session header line, or `undefined` for a synthesized session. */
+  header?: SessionHeader
+  /** The complete event log in seq order. */
+  events?: readonly SessionEvent[]
+  /** A better title than the log's own fold, when one is known. */
+  title?: string
+  options: ExportOptions
+  /** Child conversations to append as an appendix. */
+  subagents?: SubagentTranscript[]
+  /** Bytes of one image reference, or `undefined` when they are gone. */
+  loadImage?: (ref: AttachmentRef) => Promise<Buffer | undefined>
+  /** Bytes of one generic file reference, or `undefined` when they are gone. */
+  loadFile?: (ref: AttachmentRef) => Promise<Buffer | undefined>
+}
 
 /** Push every ATX heading down one level, so a child keeps its own outline. */
-function demoteHeadings(markdown) {
+function demoteHeadings(markdown: string): string {
   return markdown.replace(/^(#{1,5}) /gmu, '#$1 ')
 }
 
@@ -25,9 +52,13 @@ function demoteHeadings(markdown) {
  * Children are appended rather than inlined at the delegation call: the parent
  * log records the call, not the child's id, so matching them would be a guess.
  */
-function withMarkdownSubagents(markdown, children, imageSrc) {
+function withMarkdownSubagents(
+  markdown: string,
+  children: readonly ChildTranscript[],
+  imageSrc: ImageSource,
+): string {
   if (children.length === 0) return markdown
-  const parts = [markdown, '\n\n---\n\n', `# 子会话（${children.length}）\n`]
+  const parts: string[] = [markdown, '\n\n---\n\n', `# 子会话（${children.length}）\n`]
   for (const child of children) {
     const title = child.transcript.meta.title === '' ? child.header.id : child.transcript.meta.title
     const arrow = child.depth > 1 ? `${'↳ '.repeat(child.depth - 1)}` : ''
@@ -40,7 +71,7 @@ function withMarkdownSubagents(markdown, children, imageSrc) {
 }
 
 /** The body of a rendered document, without its own header, footer, or script. */
-function innerBody(document) {
+function innerBody(document: string): string {
   const start = document.indexOf('<body>')
   const end = document.lastIndexOf('</body>')
   if (start < 0 || end < 0) return document
@@ -55,7 +86,7 @@ function innerBody(document) {
  * The HTML appendix. Each child keeps the markup it was rendered with, minus
  * the parts that belong to a standalone document.
  */
-function withHtmlSubagents(document, children, imageSrc) {
+function withHtmlSubagents(document: string, children: readonly ChildTranscript[], imageSrc: ImageSource): string {
   if (children.length === 0) return document
   const sections = children.map((child) => {
     const title = child.transcript.meta.title === '' ? child.header.id : child.transcript.meta.title
@@ -74,8 +105,15 @@ function withHtmlSubagents(document, children, imageSrc) {
   return `${document.slice(0, anchor)}${block}${document.slice(anchor)}`
 }
 
+/** One child conversation as the exporters carry it. */
+export interface ChildTranscript {
+  header: SessionHeader
+  depth: number
+  transcript: Transcript
+}
+
 /** Sanitize one path segment derived from an untrusted attachment name. */
-function safeSegment(value, fallback) {
+function safeSegment(value: unknown, fallback: string): string {
   const cleaned = String(value ?? '')
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f]/gu, '')
@@ -91,7 +129,7 @@ function safeSegment(value, fallback) {
  * @param ref - the durable image reference.
  * @returns a path under `assets/`.
  */
-export function imageAssetPath(index, ref) {
+export function imageAssetPath(index: number, ref: AttachmentRef): string {
   const extension = mediaExtension(ref.mediaType)
   const name = safeSegment(ref.name, `image-${String(index).padStart(3, '0')}`)
   const withExtension = name.toLowerCase().endsWith(`.${extension}`) ? name : `${name}.${extension}`
@@ -99,12 +137,12 @@ export function imageAssetPath(index, ref) {
 }
 
 /** The archive path for one generic file reference. */
-export function fileAssetPath(ref) {
+export function fileAssetPath(ref: AttachmentRef): string {
   return `files/${safeSegment(ref.name, 'file')}`
 }
 
 /** A `data:` URI for one image. */
-export function dataUri(ref, bytes) {
+export function dataUri(ref: AttachmentRef, bytes: Buffer): string {
   return `data:${ref.mediaType ?? 'application/octet-stream'};base64,${bytes.toString('base64')}`
 }
 
@@ -116,19 +154,19 @@ export function dataUri(ref, bytes) {
  *   the only I/O this function performs.
  * @returns `{ format, baseName, filename, contentType, buffer, files, transcript, missingImages }`.
  */
-export async function produceExport(input) {
+export async function produceExport(input: ProduceExportInput): Promise<ExportArtifact> {
   const { header, events, options } = input
-  const loadImage = input.loadImage ?? (async () => undefined)
-  const loadFile = input.loadFile ?? (async () => undefined)
+  const loadImage = input.loadImage ?? (async (): Promise<Buffer | undefined> => undefined)
+  const loadFile = input.loadFile ?? (async (): Promise<Buffer | undefined> => undefined)
   const mode = effectiveImageMode(options.format, options)
 
-  const sink = { images: new Map(), files: new Map() }
+  const sink: AttachmentSink = { images: new Map(), files: new Map() }
   const transcript = buildTranscript(header, events, options, sink)
   if (typeof input.title === 'string' && input.title !== '') transcript.meta.title = input.title
 
   // Build the children before asset paths are assigned: their images go into
   // the same sink, so one archive carries every attachment both documents use.
-  const children = (Array.isArray(input.subagents) ? input.subagents : []).map((child) => {
+  const children: ChildTranscript[] = (Array.isArray(input.subagents) ? input.subagents : []).map((child) => {
     const childTranscript = buildTranscript(child.header, child.events, options, sink)
     const title = typeof child.title === 'string' && child.title !== '' ? child.title : childTranscript.meta.title
     if (title !== '') childTranscript.meta.title = title
@@ -138,8 +176,8 @@ export async function produceExport(input) {
   // Assign every asset its final archive path up front: the renderers need the
   // paths, and the paths have to be stable across the Markdown, the HTML, and
   // the archive listing.
-  const imagePaths = new Map()
-  const images = []
+  const imagePaths = new Map<string, string>()
+  const images: Array<{ key: string; ref: AttachmentRef }> = []
   let index = 0
   for (const [key, ref] of sink.images) {
     index += 1
@@ -147,8 +185,8 @@ export async function produceExport(input) {
     images.push({ key, ref })
   }
 
-  const imageBytes = new Map()
-  const missingImages = []
+  const imageBytes = new Map<string, Buffer>()
+  const missingImages: AttachmentRef[] = []
   if (mode !== 'none') {
     for (const entry of images) {
       const bytes = await loadImage(entry.ref)
@@ -157,7 +195,7 @@ export async function produceExport(input) {
     }
   }
 
-  const imageSrc = (ref) => {
+  const imageSrc: ImageSource = (ref) => {
     if (mode === 'none') return null
     const key = attachmentKey(ref)
     const bytes = imageBytes.get(key)
@@ -232,10 +270,10 @@ export async function produceExport(input) {
   }
 
   // A bundle references its assets relatively, so the same HTML renders on disk.
-  const bundleSrc = (ref) => imagePaths.get(attachmentKey(ref)) ?? null
+  const bundleSrc: ImageSource = (ref) => imagePaths.get(attachmentKey(ref)) ?? null
   const bundleHtml = withHtmlSubagents(renderHtml(transcript, { imageSrc: bundleSrc }), children, bundleSrc)
   const bundleText = renderText(transcript)
-  const entries = [
+  const entries: Array<{ path: string; data: string | Uint8Array }> = [
     { path: `${baseName}.md`, data: markdown },
     { path: `${baseName}.html`, data: bundleHtml },
     { path: `${baseName}.txt`, data: bundleText },
@@ -243,13 +281,12 @@ export async function produceExport(input) {
   for (const entry of images) {
     const bytes = imageBytes.get(entry.key)
     if (bytes === undefined) continue
-    entries.push({ path: imagePaths.get(entry.key), data: bytes })
+    entries.push({ path: imagePaths.get(entry.key) ?? entry.key, data: bytes })
   }
-  for (const [key, ref] of sink.files) {
+  for (const ref of sink.files.values()) {
     const bytes = await loadFile(ref)
     if (bytes === undefined || bytes === null) continue
     entries.push({ path: fileAssetPath(ref), data: bytes })
-    void key
   }
   // A bundle can be both readable and replayable: the sidecar sits next to the
   // rendered artifacts and the README-equivalent `meta.json` says it is there.
@@ -270,7 +307,7 @@ export async function produceExport(input) {
           attachmentId: typeof entry.ref.attachmentId === 'string' ? entry.ref.attachmentId : '',
           name: typeof entry.ref.name === 'string' ? entry.ref.name : '',
           mediaType: typeof entry.ref.mediaType === 'string' ? entry.ref.mediaType : '',
-          bytes: imageBytes.get(entry.key).length,
+          bytes: imageBytes.get(entry.key)?.length ?? 0,
         })),
       null,
       2,
@@ -292,7 +329,7 @@ export async function produceExport(input) {
         counts: transcript.meta.counts,
         options,
         importable: options.withLog === true,
-        ...options.withLog === true ? { log: LOG_FILENAME } : {},
+        ...(options.withLog === true ? { log: LOG_FILENAME } : {}),
       },
       null,
       2,

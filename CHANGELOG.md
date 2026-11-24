@@ -3,6 +3,103 @@
 Notable changes only. Versions follow semantic versioning; this is a DSH
 plugin, so a new capability is a minor bump and a fix is a patch.
 
+## 0.4.1 — 2026-11-29
+
+保存到目录在 Windows 上不能用了两次：一次是路径被拼错，一次是权限被降级。两次都修了。
+
+### 修复
+
+- **`X:\` 这类目录被当成相对路径。** 「绝对路径」的判断只认 `/` 开头，于是
+  `X:\` 被拼到会话工作目录后面，变成 `C:\…\X:\dsh-chat-….txt`。现在盘符路径
+  （`X:\`、`X:/`）和 UNC 路径（`\\server\share\`）都按绝对路径处理，拼接也用
+  Windows 分隔符。
+- **保存时没有继承会话自己的权限。** 保存走 HTTP 路由，它不是 agent 调用，所以
+  宿主解析策略时拿不到发起导出的会话，落到部署默认的 `workspace-write`——即使
+  该会话本身是完全权限，写 X 盘也会被拒。现在保存请求会：
+  1. 通过 `ctx.sessions` 找到该会话的实时对象，连同会话一起解析策略；
+  2. 再把会话日志里**最后一条 `sandbox/mode` 事件**折叠进请求（宿主的策略服务
+     就是这么算的，`effective = 投影状态 ?? 部署默认`）。这一步专门兜住
+     「路由不是 agent 调用、投影还没水合」的情况，否则照样会静默降级。
+
+  没有放宽任何权限：折叠的是会话自己记录过的模式，插件既不接受界面传来的模式，
+  也不去申请 escalation。
+- **沙箱拒绝不再是原始报错。** 以前只会看到 `cannot write "…": file access denied
+  under workspace-write mode`，现在会说明：实际生效的是哪个模式、为什么没能用上
+  会话的权限（没解析到策略 / 日志里没有模式 / 找不到实时会话 / 宿主仍按更严的判），
+  以及两条可行出路（存到会话工作目录内，或改用浏览器下载）。HTTP 状态码也从
+  笼统的 500 变成 403 `sandbox-denied`。
+
+### 新增
+
+- **对话框标题上带版本号**，例如 `导出会话文字稿 · dsh-chat-export v0.4.1`，一眼
+  能分辨装的是新版还是旧版。版本号只有一个来源，测试会和 `package.json` 比对，
+  漂了就会红。
+- **「刷新预览」按钮挪到「预览开头」旁边。** 上一版把它放在预览框右上角，结果
+  在预览还没打开时根本看不见——等于没有。
+
+## 0.4.0 — 2026-11-28
+
+Plain text becomes the default export, the command gets a new name, the sources
+become TypeScript, and three switches in the dialog start working.
+
+### 新增
+
+- **预览可以刷新。** 预览框右上角多一个「刷新预览」：改完开关重新生成，不用先
+  「收起预览」再「预览开头」两次。预览用的是**和导出同一套选项**（原来只发了
+  `thinking` / `tools` / `scope` 三个），所以它看到的就是导出的样子；开关一改，
+  预览标为「已过期」，不会安静地继续描述一份已经不一样的产物。
+- **内容开关记住上次状态，并且真的打开时用上。** 九个开关本来就写进
+  `localStorage`，但对话框只在「这个会话第一次建条目」时读它——当天先访问过的
+  会话再打开，看到的是当时的开关。现在每次打开都按记住的表单铺一遍（目录、
+  预览、导入/新建的输入仍按会话保留）。
+
+### 破坏性改动
+
+- **命令 `/export-md` 改名为 `/export-chat`。** 旧名字不再注册：它本来就只是因为
+  「默认导出 Markdown」而得名，而默认已经换了。参数语法一字未变。
+- **默认导出 `txt`，不再是 `md`。** 不带参数敲 `/export-chat` 或直接点对话框的
+  「导出」，产出的是纯文本：任何机器都能打开，不用先选一个渲染器。要 Markdown
+  就写 `/export-chat md`（对话框里「纯文本」也排到了格式第一位）。
+- **产物里去掉了「由 dsh-chat-export 从 DeepSeek Harness 会话导出」这行署名。**
+  Markdown 的引用行、纯文本的分隔行、HTML 的副标题都不再有它；文字稿只讲会话
+  本身。（HTML 底栏那句内容说明保留。）
+- **改用 pnpm。** 删掉 `package-lock.json`，加 `pnpm-lock.yaml` 和
+  `packageManager` 字段；`pnpm-workspace.yaml` 里放 `onlyBuiltDependencies`
+  （pnpm 12 不再读 package.json 的 `pnpm` 字段，不写它每次 install 都会因为
+  esbuild 的 postinstall 报 `ERR_PNPM_IGNORED_BUILDS`）。
+- **源码改为 TypeScript，发布 `dist/`。** `src/` 全是 `.ts`，`tsc` 编译到 `dist/`，
+  `main` / `exports` / `files` 指向 `dist`；`pnpm build` 生成，`prepare` 让
+  `pnpm install` 和 git 安装都能自动构建。`tsconfig` 打开 `strict`、
+  `verbatimModuleSyntax`、`erasableSyntaxOnly`，`moduleDetection` 设为 `legacy`
+  —— 浏览器半是没有 import 的经典脚本，`auto` 会把它当模块并补一行 `export {}`，
+  那会让 `new Function` 直接语法错误。
+
+### 修复
+
+- **内容开关有三个是死的。** 对话框里的「用户输入」「模型输出」「子会话」看着能拨，
+  但两处都没人搬：浏览器端的 `paramsOf` 只发了固定的九个键，宿主端的
+  `optionsFromQuery` 也只读这九个，所以这三个开关无论怎么拨都回到默认值。
+  现在两边都按「选项全集」走：浏览器端从 `defaultForm()` 的键里派生，
+  宿主端逐个 `readBool`，`explicitKeys` 也补齐了。新增三组回归测试盯着这条链路：
+  表单发出的每个键必须被宿主读到（`test/client.test.js`、`test/options.test.js`），
+  并在真实路由上验证每个开关都改变了产物（`test/host.test.js`、`.preview` 路由同理）。
+
+### 清理
+
+- 删掉迁移时暴露的死代码：未使用的 `HUMAN_SOURCE_KINDS` / `messageIdOf` /
+  `callIdsDeclared` / `react` require，以及三个从不读的参数（`buildArtifact` 的
+  `state`、`resolveSaveDirectory` 的 `artifact`、`saveArtifact` 的 `ctx`）。
+  `tsconfig` 打开 `noUnusedLocals` / `noUnusedParameters`，以后漏网会直接报错。
+- README 重写：删掉过时截图与重复叙述，补齐「默认纯文本 / 预览刷新 / 开关记忆」；
+  `docs/验收记录.md` 从 446 行历史逐轮流水，改成只讲当前验证面、状态码与还需人工
+  看一眼的那一条。
+
+### 兼容性
+
+- Node `>=22`，pnpm 装依赖（`packageManager: pnpm@12`）。
+- 命令名和默认格式都变了，这是一次 minor 版本里的破坏性改动；参数语法、
+  `/import-session`、路由和界面其余部分不变。
+
 ## 0.3.1 — 2026-11-21
 
 A patch release: the composer's input fields and workspace picker work as

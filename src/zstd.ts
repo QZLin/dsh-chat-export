@@ -27,6 +27,19 @@ const ZSTD_MAGIC = 0xfd2fb528
 /** How many bytes of a frame header precede its block list, at most. */
 const MAX_FRAME_HEADER_BYTES = 18
 
+/** The byte range of one complete frame. */
+export interface ZstdFrame {
+  start: number
+  end: number
+}
+
+/** The frames found in an artifact, plus where a torn last frame begins. */
+export interface ZstdScan {
+  frames: ZstdFrame[]
+  /** Offset of an incomplete trailing frame, when the write was interrupted. */
+  tornStart?: number
+}
+
 /**
  * Locate every complete frame in a Zstandard artifact.
  *
@@ -40,8 +53,11 @@ const MAX_FRAME_HEADER_BYTES = 18
  * @param maxFrames - optional complete-frame limit for metadata-only readers.
  * @returns `{ frames: [{start, end}], tornStart? }`.
  */
-export function scanZstdFrames(buffer, maxFrames = Number.POSITIVE_INFINITY) {
-  const frames = []
+export function scanZstdFrames(
+  buffer: Buffer,
+  maxFrames = Number.POSITIVE_INFINITY,
+): ZstdScan {
+  const frames: ZstdFrame[] = []
   let offset = 0
   while (offset < buffer.length) {
     const start = offset
@@ -108,9 +124,9 @@ export function scanZstdFrames(buffer, maxFrames = Number.POSITIVE_INFINITY) {
  * @param buffer - the artifact bytes.
  * @returns the concatenated plaintext of every complete frame.
  */
-export function decodeZstdFrames(buffer) {
+export function decodeZstdFrames(buffer: Buffer): Buffer {
   const { frames } = scanZstdFrames(buffer)
-  const parts = []
+  const parts: Buffer[] = []
   for (const frame of frames) {
     parts.push(zstdDecompressSync(buffer.subarray(frame.start, frame.end)))
   }
@@ -122,6 +138,6 @@ export function decodeZstdFrames(buffer) {
  * @param buffer - the `.jsonl.zstd` bytes.
  * @returns the decoded text.
  */
-export function decodeSessionArtifact(buffer) {
+export function decodeSessionArtifact(buffer: Buffer): string {
   return decodeZstdFrames(buffer).toString('utf8')
 }

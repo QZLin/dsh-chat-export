@@ -7,9 +7,16 @@
 // therefore shows a hole where the work happened.
 
 import { readSessionLog, readSessionTitle } from './sources.js'
+import type { ExportServices, HostContext, SessionHeader, SubagentTranscript } from './types.js'
+
+/** One subagent found under a session, before its log is read. */
+export interface Descendant {
+  header: SessionHeader
+  depth: number
+}
 
 /** Session ids are stored with and without the `session-` prefix. */
-export function bareSessionId(id) {
+export function bareSessionId(id: string | undefined): string {
   const value = String(id ?? '')
   return value.startsWith('session-') ? value.slice('session-'.length) : value
 }
@@ -23,14 +30,14 @@ export function bareSessionId(id) {
  *
  * @returns session headers, or `[]` when no service can list them.
  */
-export async function listSessionHeaders(ctx) {
+export async function listSessionHeaders(ctx: HostContext): Promise<SessionHeader[]> {
   try {
     const query = ctx.get('sessionQuery')
     if (query !== undefined && typeof query.listSessions === 'function') {
-      const records = await query.listSessions()
+      const records: unknown = await query.listSessions()
       const headers = (Array.isArray(records) ? records : [])
-        .map((record) => record?.header)
-        .filter((header) => header !== null && header !== undefined && typeof header.id === 'string')
+        .map((record) => record?.header as SessionHeader | undefined)
+        .filter((header): header is SessionHeader => header !== null && header !== undefined && typeof header.id === 'string')
       if (headers.length > 0) return headers
     }
   } catch {
@@ -39,10 +46,10 @@ export async function listSessionHeaders(ctx) {
   try {
     const persistence = ctx.get('sessionPersistence')
     if (persistence !== undefined && typeof persistence.list === 'function') {
-      const snapshots = await persistence.list({})
+      const snapshots: unknown = await persistence.list({})
       return (Array.isArray(snapshots) ? snapshots : [])
-        .map((snapshot) => snapshot?.header)
-        .filter((header) => header !== null && header !== undefined && typeof header.id === 'string')
+        .map((snapshot) => snapshot?.header as SessionHeader | undefined)
+        .filter((header): header is SessionHeader => header !== null && header !== undefined && typeof header.id === 'string')
     }
   } catch {
     // no service can list sessions on this host
@@ -62,8 +69,12 @@ export async function listSessionHeaders(ctx) {
  * @param limit - stop after this many descendants.
  * @returns `[{ header, depth }]`, parents before their own children.
  */
-export function collectDescendants(headers, sessionId, limit = 50) {
-  const byParent = new Map()
+export function collectDescendants(
+  headers: readonly SessionHeader[] | undefined,
+  sessionId: string,
+  limit = 50,
+): Descendant[] {
+  const byParent = new Map<string, SessionHeader[]>()
   for (const header of Array.isArray(headers) ? headers : []) {
     if (typeof header?.parentSession !== 'string') continue
     if (header.origin !== 'subagent') continue
@@ -73,11 +84,12 @@ export function collectDescendants(headers, sessionId, limit = 50) {
     else list.push(header)
   }
 
-  const found = []
-  const seen = new Set([bareSessionId(sessionId)])
-  const queue = [{ id: bareSessionId(sessionId), depth: 0 }]
+  const found: Descendant[] = []
+  const seen = new Set<string>([bareSessionId(sessionId)])
+  const queue: Array<{ id: string; depth: number }> = [{ id: bareSessionId(sessionId), depth: 0 }]
   while (queue.length > 0 && found.length < limit) {
     const current = queue.shift()
+    if (current === undefined) break
     for (const child of byParent.get(current.id) ?? []) {
       const key = bareSessionId(child.id)
       if (seen.has(key)) continue
@@ -104,14 +116,20 @@ export function collectDescendants(headers, sessionId, limit = 50) {
  * @param options - `{ limit? }`.
  * @returns `[{ header, events, title, depth }]`.
  */
-export async function loadSubagents(ctx, services, sessionId, signal, options = {}) {
+export async function loadSubagents(
+  ctx: HostContext,
+  services: ExportServices,
+  sessionId: string,
+  signal?: AbortSignal,
+  options: { limit?: number } = {},
+): Promise<SubagentTranscript[]> {
   const found = collectDescendants(await listSessionHeaders(ctx), sessionId, options.limit ?? 50)
-  const out = []
+  const out: SubagentTranscript[] = []
   for (const { header, depth } of found) {
-    const log = await readSessionLog(services, header.id, signal)
+    const log = await readSessionLog(services, header.id ?? '', signal)
     if (log === undefined) continue
     const resolved = log.header ?? header
-    const title = await readSessionTitle(services, header.id, log.events, signal)
+    const title = await readSessionTitle(services, header.id ?? '', log.events, signal)
     out.push({ header: resolved, events: log.events, title, depth })
   }
   return out

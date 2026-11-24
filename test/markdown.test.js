@@ -99,10 +99,12 @@ describe('formatting helpers', () => {
 })
 
 describe('renderMarkdown', () => {
-  it('starts with the title and the export banner', () => {
+  it('starts with the title and carries no attribution banner', () => {
     const { markdown } = render([turnStart(0, 1), userMessage(1, 'm', [text('hi')])], {}, {})
     expect(markdown.startsWith('# hi\n')).toBe(true)
-    expect(markdown).toContain('dsh-chat-export')
+    // The transcript says what happened and nothing about the tool that made it.
+    expect(markdown).not.toContain('dsh-chat-export')
+    expect(markdown).not.toContain('从 DeepSeek Harness 会话导出')
   })
 
   it('falls back to a generic title for an untitled, empty session', () => {

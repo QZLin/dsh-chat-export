@@ -2,7 +2,21 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const CLIENT_SOURCE = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
+/**
+ * The compiled browser half, read as text so the tests can assert on what the
+ * bundle actually contains (labels, keys, defaults) as well as evaluate it.
+ *
+ * `pnpm test` builds first (`pretest`), so this is the artifact the harness
+ * loads, not a stale copy.
+ */
+const CLIENT_SOURCE = readFileSync(fileURLToPath(new URL('../dist/client.js', import.meta.url)), 'utf8')
+
+/** Index of the first `}` that closes a block opened at `start`, line-based. */
+function closingBrace(source, start) {
+  const match = /\n\s*\}/u.exec(source.slice(start))
+  expect(match, 'closing brace').not.toBe(null)
+  return start + match.index
+}
 
 /**
  * The browser half is a plain client bundle: it registers a factory with
@@ -172,6 +186,17 @@ describe('client bundle shape', () => {
     expect(exports.inject).toEqual(['slots', 'locale'])
     expect(typeof exports.ChatExportController).toBe('function')
   })
+
+  it('shows the manifest version in the dialog title', async () => {
+    // The title is how a person tells a fresh build from a stale one, so a
+    // hardcoded version that drifts from package.json would actively mislead.
+    const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
+    const { exports } = await loadClient()
+    for (const locale of ['zh', 'en']) {
+      const title = exports.locales[locale]['dialog.title']
+      expect(title, locale).toContain(`dsh-chat-export v${manifest.version}`)
+    }
+  })
 })
 
 describe('apply', () => {
@@ -205,13 +230,14 @@ describe('apply', () => {
     const controller = registrations[0].inject().controller
     const adopt = vi.spyOn(controller, 'adoptPending').mockResolvedValue(undefined)
 
-    listener('s1', 'export-md', { kind: 'success' })
+    listener('s1', 'export-chat', { kind: 'success' })
     expect(adopt).toHaveBeenCalledWith('s1')
 
     adopt.mockClear()
     listener('s1', 'export', { kind: 'success' })
-    listener('s1', 'export-md', { kind: 'error', text: 'bad arguments' })
-    listener('s1', 'export-md', null)
+    listener('s1', 'export-md', { kind: 'success' })
+    listener('s1', 'export-chat', { kind: 'error', text: 'bad arguments' })
+    listener('s1', 'export-chat', null)
     expect(adopt).not.toHaveBeenCalled()
   })
 })
@@ -226,7 +252,7 @@ describe('ChatExportController', () => {
     const controller = new loaded.exports.ChatExportController()
     const entry = controller.entryOf('s1')
     expect(entry.open).toBe(false)
-    expect(entry.form.format).toBe('md')
+    expect(entry.form.format).toBe('txt')
     expect(controller.entryOf('s1')).toBe(controller.entryOf('s1'))
   })
 
@@ -249,6 +275,37 @@ describe('ChatExportController', () => {
     expect(url.searchParams.get('format')).toBe('zip')
     expect(url.searchParams.get('thinking')).toBe('true')
     expect(url.searchParams.get('scope')).toBe('full')
+  })
+
+  it('sends every switch, so no control is a no-op', async () => {
+    const controller = new loaded.exports.ChatExportController()
+    const form = controller.entryOf('s1').form
+    // Flip every switch away from its default and check each one travels.
+    for (const key of Object.keys(form)) {
+      if (key === 'format' || key === 'withLog') continue
+      controller.setField('s1', key, typeof form[key] === 'boolean' ? !form[key] : form[key])
+    }
+    const params = controller.paramsOf(controller.entryOf('s1'))
+    for (const key of Object.keys(form)) {
+      if (key === 'format') continue
+      expect(params.get(key), key).not.toBe(null)
+    }
+    expect(params.get('userInput')).toBe(String(!form.userInput))
+    expect(params.get('modelOutput')).toBe(String(!form.modelOutput))
+    expect(params.get('subagents')).toBe(String(!form.subagents))
+  })
+
+  it('agrees with the host about which switches exist', async () => {
+    // The two halves cannot share a module, so the host's own option keys are
+    // the checklist: a switch the dialog sends that the host never reads is a
+    // dead control, and one the host reads that the dialog never sends is a
+    // setting the UI cannot reach.
+    const { defaultOptions } = await import('../src/options.js')
+    const controller = new loaded.exports.ChatExportController()
+    const params = controller.paramsOf(controller.entryOf('s1'))
+    const sent = new Set([...params.keys()])
+    const host = Object.keys(defaultOptions()).filter((key) => key !== 'format')
+    expect(host.filter((key) => !sent.has(key))).toEqual([])
   })
 
   it('downloads a blob and reports the server filename', async () => {
@@ -344,6 +401,47 @@ describe('ChatExportController', () => {
     expect(controller.entryOf('s1').preview).toContain('# 会话记录')
     await controller.loadPreview('s1')
     expect(controller.entryOf('s1').preview).toBeNull()
+  })
+
+  it('refreshes the preview with the whole form, in place', async () => {
+    const fetchImpl = stubFetch(() => response('# 会话记录'))
+    const controller = new loaded.exports.ChatExportController(fetchImpl, () => {})
+    await controller.loadPreview('s1')
+    controller.setField('s1', 'userInput', false)
+    controller.setField('s1', 'tools', true)
+    await controller.refreshPreview('s1')
+
+    const last = new URL(fetchImpl.calls.at(-1).url, 'http://127.0.0.1')
+    expect(last.pathname).toBe('/api/dsh-chat-export.preview')
+    // Not just thinking/tools/scope: the preview runs the same option surface
+    // as the export, so every switch has to travel.
+    expect(last.searchParams.get('userInput')).toBe('false')
+    expect(last.searchParams.get('tools')).toBe('true')
+    expect(last.searchParams.get('modelOutput')).toBe('true')
+    expect(last.searchParams.get('subagents')).toBe('true')
+    // Refreshing keeps the preview open rather than toggling it away.
+    expect(controller.entryOf('s1').preview).toContain('# 会话记录')
+  })
+
+  it('marks a shown preview stale when a switch changes', async () => {
+    const controller = new loaded.exports.ChatExportController(stubFetch(() => response('# x')), () => {})
+    await controller.loadPreview('s1')
+    expect(controller.entryOf('s1').previewStale).toBe(false)
+
+    controller.setField('s1', 'thinking', false)
+    expect(controller.entryOf('s1').previewStale).toBe(true)
+
+    // Re-setting the same value is not a change, and refreshing clears the mark.
+    controller.setField('s1', 'thinking', false)
+    expect(controller.entryOf('s1').previewStale).toBe(true)
+    await controller.refreshPreview('s1')
+    expect(controller.entryOf('s1').previewStale).toBe(false)
+  })
+
+  it('does not mark anything stale while no preview is open', async () => {
+    const controller = new loaded.exports.ChatExportController(stubFetch(() => response('# x')), () => {})
+    controller.setField('s1', 'thinking', false)
+    expect(controller.entryOf('s1').previewStale).toBe(false)
   })
 
   it('reports a preview failure', async () => {
@@ -541,7 +639,7 @@ describe('locale completeness', () => {
     for (const locale of ['zh', 'en']) {
       const start = source.indexOf(`const ${locale} = {`)
       expect(start, `${locale} dictionary`).toBeGreaterThan(-1)
-      const end = source.indexOf('\n    }', start)
+      const end = closingBrace(source, start)
       const body = source.slice(start, end)
       out[locale] = new Set([...body.matchAll(/'([^']+)':/gu)].map((match) => match[1]))
     }
@@ -580,7 +678,7 @@ describe('default agreement with the host', () => {
   function clientDefaults(source) {
     const start = source.indexOf('function defaultForm()')
     expect(start).toBeGreaterThan(-1)
-    const body = source.slice(start, source.indexOf('\n    }', start))
+    const body = source.slice(start, closingBrace(source, start))
     return Object.fromEntries(
       [...body.matchAll(/(\w+):\s*(?:'([^']*)'|(true|false)|(\d+))/gu)].map((m) => [
         m[1],
@@ -631,12 +729,44 @@ describe('remembering the dialog options', () => {
     expect(entry.mode).toBe('save')
   })
 
+  it('remembers every content switch, not just the format', async () => {
+    const loaded = await loadClient()
+    stubStorage()
+    const first = new loaded.exports.ChatExportController(stubFetch(() => response('x')), () => {})
+    const switches = ['userInput', 'modelOutput', 'thinking', 'tools', 'system', 'injected', 'timestamps', 'usage', 'subagents']
+    const base = first.entryOf('s1').form
+    for (const key of switches) first.setField('s1', key, !base[key])
+
+    const second = new loaded.exports.ChatExportController(stubFetch(() => response('x')), () => {})
+    const form = second.entryOf('s1').form
+    for (const key of switches) expect(form[key], key).toBe(!base[key])
+  })
+
+  it('opens a session visited earlier with the last-used switches', async () => {
+    const loaded = await loadClient()
+    stubStorage()
+    const controller = new loaded.exports.ChatExportController(stubFetch(() => response('x')), () => {})
+    // This entry exists from an earlier render, before the switches changed.
+    expect(controller.entryOf('s1').form.injected).toBe(false)
+    controller.setField('s1', 'injected', true)
+    controller.setField('s2', 'tools', true)
+
+    // Opening the stale entry adopts the remembered form instead of its own.
+    controller.open('s1')
+    expect(controller.entryOf('s1').form.injected).toBe(true)
+    expect(controller.entryOf('s1').form.tools).toBe(true)
+    // Per-session state is not overwritten by the remembered form.
+    controller.patch('s1', { directory: '/tmp/out' })
+    controller.open('s1')
+    expect(controller.entryOf('s1').directory).toBe('/tmp/out')
+  })
+
   it('ignores a corrupt saved payload', async () => {
     const loaded = await loadClient()
     const map = stubStorage()
     map.set('dsh-chat-export.form.v1', 'null')
     const controller = new loaded.exports.ChatExportController(stubFetch(() => response('x')), () => {})
-    expect(controller.entryOf('s1').form.format).toBe('md')
+    expect(controller.entryOf('s1').form.format).toBe('txt')
   })
 
   it('drops saved fields it does not recognise or that changed type', async () => {
@@ -654,37 +784,73 @@ describe('remembering the dialog options', () => {
     const loaded = await loadClient()
     delete globalThis.window.localStorage
     const controller = new loaded.exports.ChatExportController(stubFetch(() => response('x')), () => {})
-    expect(controller.entryOf('s1').form.format).toBe('md')
+    expect(controller.entryOf('s1').form.format).toBe('txt')
     // Writing must not throw either.
     expect(() => controller.setField('s1', 'format', 'txt')).not.toThrow()
   })
 })
 
-/** Render the header action with the dialog open. */
-async function renderOpenDialog(entryOverrides = {}) {
+/**
+ * Render the header action with the dialog open.
+ *
+ * `controllerOverrides` lets a test watch what the UI calls, which is how the
+ * preview's refresh button is checked without a DOM.
+ */
+async function renderOpenDialog(entryOverrides = {}, controllerOverrides = {}) {
   const { exports, styles } = await loadClient()
   const { ctx, registrations } = stubCtx()
   exports.apply(ctx)
   const { component } = registrations[0]
   const entry = { open: true, tab: 'export', form: exports.defaultForm(), ...entryOverrides }
+  const controller = {
+    open: () => {},
+    close: () => {},
+    clearNotice: () => {},
+    setTab: () => {},
+    setField: () => {},
+    patch: () => {},
+    refreshPreview: () => {},
+    ...controllerOverrides,
+  }
   const tree = component({
     sessionId: 'session-1',
     useChatExport: (select) => select({ bySession: { 'session-1': entry } }),
-    controller: {
-      open: () => {},
-      close: () => {},
-      clearNotice: () => {},
-      setTab: () => {},
-      setField: () => {},
-      patch: () => {},
-    },
+    controller,
     t: (key) => key,
   })
   // children: [button, dialog, toast|null]; the dialog is a component, so it
   // has to be called once before its Modal element exists.
   const dialogNode = tree.children[1]
   const modal = dialogNode.type(dialogNode.props)
-  return { modal, exports, styles }
+  return { modal, exports, styles, controller }
+}
+
+/** Depth-first search through a rendered tree for one element by className. */
+function findByClass(node, className) {
+  if (node === null || node === undefined || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findByClass(child, className)
+      if (found !== null) return found
+    }
+    return null
+  }
+  if (node.props !== null && node.props !== undefined && node.props.className === className) return node
+  return findByClass(node.children, className)
+}
+
+/** Render the export tab's body out of the open dialog. */
+async function renderExportBody(entryOverrides, controllerOverrides) {
+  const { modal } = await renderOpenDialog(entryOverrides, controllerOverrides)
+  const body = modal.children.children[1]
+  return body.type(body.props)
+}
+
+/** Render the export tab's footer controls out of the open dialog. */
+async function renderExportFooter(entryOverrides, controllerOverrides) {
+  const { modal } = await renderOpenDialog(entryOverrides, controllerOverrides)
+  const footer = modal.props.footer
+  return footer.type(footer.props)
 }
 
 describe('composing a dialogue', () => {
@@ -844,6 +1010,48 @@ describe('composing a dialogue', () => {
     await second.loadWorkspaces('s1')
     expect(second.entryOf('s1').workspacesLoaded).toBe(true)
     expect(failing.calls).toHaveLength(1)
+  })
+})
+
+describe('refreshing the preview', () => {
+  it('always puts a refresh button beside the preview toggle', async () => {
+    const calls = []
+    // It must be visible before the first preview is opened; otherwise users
+    // quite reasonably look beside “Preview the beginning” and cannot find it.
+    const tree = await renderExportFooter(
+      { preview: null, busy: false, previewLoading: false },
+      { refreshPreview: (id) => calls.push(id) },
+    )
+    const [toggle, button] = tree.children
+    expect(toggle.props.children).toBe('preview.show')
+    expect(button.props.className).toBe('dshce-preview-refresh')
+    expect(button.type).toBe('Button')
+    expect(button.props.children).toBe('preview.refresh')
+    expect(button.props.disabled).toBe(false)
+    button.props.onClick()
+    expect(calls).toEqual(['session-1'])
+  })
+
+  it('says so when the switches no longer match the preview', async () => {
+    const stale = await renderExportBody({ preview: '# x', previewStale: true })
+    expect(findByClass(stale, 'dshce-preview-stale')).not.toBeNull()
+    expect(findByClass(stale, 'dshce-preview-stale').props.children).toBe('preview.stale')
+
+    const fresh = await renderExportBody({ preview: '# x', previewStale: false })
+    expect(findByClass(fresh, 'dshce-preview-stale')).toBeNull()
+  })
+
+  it('disables the button while a refresh is in flight', async () => {
+    const tree = await renderExportFooter({ preview: '# x', previewLoading: true })
+    const button = findByClass(tree, 'dshce-preview-refresh')
+    expect(button.props.disabled).toBe(true)
+    expect(button.props.children).toBe('preview.loading')
+  })
+
+  it('shows no preview header at all when the preview is closed', async () => {
+    const tree = await renderExportBody({ preview: null, previewLoading: false })
+    expect(findByClass(tree, 'dshce-preview-head')).toBeNull()
+    expect(findByClass(tree, 'dshce-preview-refresh')).toBeNull()
   })
 })
 
