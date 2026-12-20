@@ -44,7 +44,8 @@
     "url": "git+https://github.com/DDDMUC/dsh-chat-export.git"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": ">=0.1.6-alpha.2 <0.4.0-0 || ^0.3.0-0"
   },
   "packageManager": "pnpm@12.22.0",
   "scripts": {
@@ -73,7 +74,7 @@
       ]
     },
     "engines": {
-      "dsh": ">=0.1.6-alpha.2"
+      "dsh": ">=0.1.6-alpha.2 <0.4.0-0 || ^0.3.0-0"
     }
   }
 }
